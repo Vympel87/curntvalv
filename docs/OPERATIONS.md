@@ -103,6 +103,35 @@ Alert on slot lag (Monitoring) well before the cap.
 For Postgres failover follow the README section "Postgres failover"
 (`synchronized_standby_slots`, failover slots, Postgres 17).
 
+## MySQL
+
+MySQL 8.0 or later, set up as in the README section "MySQL" (GTIDs,
+`binlog_row_metadata = FULL`, an account with `REPLICATION SLAVE`).
+
+**Binlog retention is the buffer.** MySQL removes binlogs after
+`binlog_expire_logs_seconds` (default 30 days) whether curntValv read them
+or not; there is no slot that holds them. If the cluster is down or ingest
+is stopped for longer, the server purges transactions the cluster has not
+stored and ingest stops with "purged binlogs" (ErrBinlogLost). Keep the
+retention well above the longest outage you plan for, and alert on the
+source state (Monitoring). Disk for binlogs is the server's usual binlog
+volume over that period.
+
+**Failover.** Point `--mysql-url` at a name that follows the primary. A
+promoted replica with GTIDs has the same transactions, so ingest goes on
+from the stored GTID set. A replica that lacks transactions the cluster
+stored stops ingest with "does not have" (ErrDiverged): the changes in
+between exist only in the log, and a `source reset` for MySQL does not
+exist yet, so point the URL back at a server that has them, or start over
+(below).
+
+**Tables without a primary key** are captured, but their changes have no
+key columns: sinks that upsert by key (mirrors, Meilisearch, Kafka keys)
+need one.
+
+**DDL** needs no action: a changed table brings a new schema, and
+schema change events (`schema_changes=true`) announce it.
+
 ## Monitoring
 
 Scrape `/metrics` on every node. Sinks and the source report on the
@@ -184,6 +213,8 @@ What a node loses and how it comes back:
 | A majority down | Nothing is committed: ingest and sinks wait, Postgres keeps WAL in the slot | Bring nodes back; no data is lost while a majority's disks survive |
 | A majority's disks lost | The log on those nodes is gone | See "Starting over" |
 | Postgres failover | Followed if safe, else ingest stops with a reason | README, "Postgres failover"; `curntvalv source reset --to-slot` accepts a gap |
+| MySQL failover | Followed when the new primary has every stored GTID, else ingest stops | MySQL above |
+| MySQL purged unread binlogs | Ingest stops (`purged binlogs`) | The changes are gone; start over (below) and rebuild targets |
 | A sink target down | Its runner retries with backoff; the log keeps the changes (policy block) | Fix the target; delivery resumes where it stopped |
 | A change a sink always refuses | The sink retries it forever (on_error=retry) | Fix the data or target, or use `on_error=skip`; `curntvalv sink skipped NAME` |
 | Sink behind retention (policy drop) | The sink stops (`failed`) | `curntvalv sink reset NAME --to earliest` (changes in between are lost to it) |
@@ -201,6 +232,8 @@ cluster had stored but its sinks had not delivered yet are gone, since
 Postgres no longer has them. Rebuild targets that hold state (mirrors,
 search indexes) with `curntvalv backfill start` (with `sink reset` if
 needed), and tell consumers of event streams that a gap is possible.
+With MySQL a new cluster starts after the server's current GTIDs; MySQL
+backfill does not exist yet, so rebuild such targets from a dump.
 
 **Losing the slot** (invalidated by `max_slot_wal_keep_size`, dropped by
 someone): ingest stops with "slot lost". `curntvalv source reset

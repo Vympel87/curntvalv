@@ -276,7 +276,7 @@ type StatusResponse struct {
 	CommitIndex   uint64                 `protobuf:"varint,8,opt,name=commit_index,json=commitIndex,proto3" json:"commit_index,omitempty"`
 	LastApplied   uint64                 `protobuf:"varint,9,opt,name=last_applied,json=lastApplied,proto3" json:"last_applied,omitempty"`
 	SnapshotIndex uint64                 `protobuf:"varint,10,opt,name=snapshot_index,json=snapshotIndex,proto3" json:"snapshot_index,omitempty"`
-	// Postgres source on this node: "" (none configured), "standby" (not the
+	// Source on this node: "" (none configured), "standby" (not the
 	// leader), "running", "retrying", "failed" or "resetting".
 	SourceState string        `protobuf:"bytes,11,opt,name=source_state,json=sourceState,proto3" json:"source_state,omitempty"`
 	SourceError string        `protobuf:"bytes,12,opt,name=source_error,json=sourceError,proto3" json:"source_error,omitempty"`
@@ -292,6 +292,10 @@ type StatusResponse struct {
 	ConfigIndex uint64 `protobuf:"varint,17,opt,name=config_index,json=configIndex,proto3" json:"config_index,omitempty"`
 	// Named subscriptions (replicated), by name.
 	Subscriptions []*SubscriptionStatus `protobuf:"bytes,18,rep,name=subscriptions,proto3" json:"subscriptions,omitempty"`
+	// Kind of the source on this node: "postgres" or "mysql" (design D35);
+	// empty without one, and from nodes before 1.1 (which only had
+	// Postgres).
+	SourceKind    string `protobuf:"bytes,19,opt,name=source_kind,json=sourceKind,proto3" json:"source_kind,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -450,6 +454,13 @@ func (x *StatusResponse) GetSubscriptions() []*SubscriptionStatus {
 		return x.Subscriptions
 	}
 	return nil
+}
+
+func (x *StatusResponse) GetSourceKind() string {
+	if x != nil {
+		return x.SourceKind
+	}
+	return ""
 }
 
 type SubscriptionStatus struct {
@@ -2112,7 +2123,7 @@ const file_curntvalv_v1_admin_proto_rawDesc = "" +
 	"\x11SinkSkipsResponse\x12\x14\n" +
 	"\x05total\x18\x01 \x01(\x04R\x05total\x12.\n" +
 	"\x06recent\x18\x02 \x03(\v2\x16.curntvalv.v1.SinkSkipR\x06recent\"\x0f\n" +
-	"\rStatusRequest\"\xb4\x05\n" +
+	"\rStatusRequest\"\xd5\x05\n" +
 	"\x0eStatusResponse\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x14\n" +
@@ -2135,7 +2146,9 @@ const file_curntvalv_v1_admin_proto_rawDesc = "" +
 	"\tbackfills\x18\x0f \x03(\v2\x16.curntvalv.v1.BackfillR\tbackfills\x12.\n" +
 	"\amembers\x18\x10 \x03(\v2\x14.curntvalv.v1.MemberR\amembers\x12!\n" +
 	"\fconfig_index\x18\x11 \x01(\x04R\vconfigIndex\x12F\n" +
-	"\rsubscriptions\x18\x12 \x03(\v2 .curntvalv.v1.SubscriptionStatusR\rsubscriptions\"\x8a\x01\n" +
+	"\rsubscriptions\x18\x12 \x03(\v2 .curntvalv.v1.SubscriptionStatusR\rsubscriptions\x12\x1f\n" +
+	"\vsource_kind\x18\x13 \x01(\tR\n" +
+	"sourceKind\"\x8a\x01\n" +
 	"\x12SubscriptionStatus\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
 	"\x06offset\x18\x02 \x01(\x04R\x06offset\x12\x1e\n" +

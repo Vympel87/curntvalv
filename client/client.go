@@ -93,6 +93,10 @@ type Column struct {
 	TypeOID      uint32 `json:"type_oid"`
 	TypeModifier int32  `json:"type_modifier"` // -1 without one; e.g. 24 for varchar(20)
 	Key          bool   `json:"key,omitempty"` // part of the replica identity
+	// SourceType is the column's MySQL type, e.g. "int unsigned"; the
+	// other fields then describe the Postgres type its values are written
+	// as (design D35).
+	SourceType string `json:"source_type,omitempty"`
 }
 
 // Reset describes a source reset (OpSourceReset).
@@ -133,6 +137,10 @@ type Change struct {
 	// transaction the stream sends (design D30). 0 means the change stands
 	// alone.
 	TxChanges uint32 `json:"tx_changes,omitempty"`
+	// GTID is set for changes of a MySQL source (design D35): the
+	// transaction's GTID, "uuid:number". LSN then shows the number the
+	// cluster gave the transaction.
+	GTID string `json:"gtid,omitempty"`
 	// Columns is the new table definition, for OpSchema.
 	Columns []Column `json:"columns,omitempty"`
 	// Reset is set for OpSourceReset.
@@ -355,12 +363,12 @@ func (c *Client) stream(ctx context.Context, addr string, req *pb.SubscribeReque
 
 func convert(ce *pb.ChangeEvent, schemas map[uint64]*pb.Schema) Change {
 	j := event.Change{Index: ce.GetIndex(), CommitLSN: ce.GetCommitLsn(), Seq: ce.GetSeq(), Xid: ce.GetXid(),
-		CommitTimeUs: ce.GetCommitTimeUs(), Event: ce.GetEvent(), Schema: schemas[ce.GetEvent().GetSchemaId()]}.JSON()
+		CommitTimeUs: ce.GetCommitTimeUs(), Event: ce.GetEvent(), Schema: schemas[ce.GetEvent().GetSchemaId()], GTID: ce.GetGtid()}.JSON()
 	ch := Change{ID: j.ID, Index: j.Index, LSN: j.LSN, Seq: j.Seq, Xid: j.Xid,
 		CommitTime: time.UnixMicro(ce.GetCommitTimeUs()).UTC(), Table: j.Table, Op: Op(j.Op),
-		Before: row(j.Before), After: row(j.After), Unchanged: j.Unchanged, TxChanges: ce.GetTxChanges()}
+		Before: row(j.Before), After: row(j.After), Unchanged: j.Unchanged, TxChanges: ce.GetTxChanges(), GTID: j.GTID}
 	for _, col := range j.Columns {
-		ch.Columns = append(ch.Columns, Column{Name: col.Name, Type: col.Type, TypeOID: col.TypeOID, TypeModifier: col.TypeModifier, Key: col.Key})
+		ch.Columns = append(ch.Columns, Column{Name: col.Name, Type: col.Type, TypeOID: col.TypeOID, TypeModifier: col.TypeModifier, Key: col.Key, SourceType: col.SourceType})
 	}
 	if r := j.Reset; r != nil {
 		ch.Reset = &Reset{PreviousLSN: r.PreviousLSN, PreviousSystemID: r.PreviousSystemID, PreviousTimeline: r.PreviousTimeline,

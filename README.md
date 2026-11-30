@@ -1,6 +1,6 @@
 # curntValv
 
-**Postgres CDC with a built-in, replicated event log.**
+**Postgres and MySQL CDC with a built-in, replicated event log.**
 Kafka-grade replay, single-binary simplicity.
 
 From 1.0 on, data directories, the gRPC API, the JSON form of a change,
@@ -9,14 +9,15 @@ the command line and the Go client stay compatible within 1.x
 [CHANGELOG.md](CHANGELOG.md); running it in production is in
 [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
-curntValv reads changes from Postgres (logical replication), stores them in an
-ordered log replicated across a small cluster with Raft, and delivers them to
-sinks or directly to your application.
+curntValv reads changes from Postgres (logical replication) or MySQL (the
+binlog), stores them in an ordered log replicated across a small cluster
+with Raft, and delivers them to sinks or directly to your application.
 
 ![Demo: a 3-node cluster keeps capturing changes after its leader is killed](docs/demo.gif)
 
 ```
-Postgres ──► curntValv cluster (3 nodes, one binary) ──► ClickHouse, Kafka, NATS, Redis,
+Postgres ─┐
+MySQL ────┴► curntValv cluster (3 nodes, one binary) ──► ClickHouse, Kafka, NATS, Redis,
                     │                           │     Meilisearch, S3, webhooks
                     │                           └──► your app (gRPC subscribe, Go client)
                     └── replicated, replayable event log
@@ -53,14 +54,14 @@ curntValv aims for the first set of features with the operating cost of the seco
 
 - Not a general-purpose message broker. Use NATS or Kafka for that
   (they can be curntValv sinks).
-- Postgres is the only source for now; others may follow after 1.0
+- One source per cluster: Postgres or MySQL; other databases may follow
   ([roadmap](docs/ROADMAP.md)).
 
 ## Features
 
 | Area | |
 |---|---|
-| Capture | Postgres 14+ logical replication; each change stored once, also across leader changes; Postgres failover checks; backfill of existing rows; schema change events |
+| Capture | Postgres 14+ logical replication or MySQL 8.0+ binlog (GTIDs); each change stored once, also across leader changes; failover checks; backfill of existing rows (Postgres); schema change events |
 | Log | Replicated with Raft (3 or 5 nodes); snapshots; retention by age and size; replay from any retained position; nodes added and removed at runtime |
 | Sinks | ClickHouse (changelog or typed mirror tables), webhooks, Kafka (transactions, tombstones), NATS JetStream, Redis Streams, Meilisearch, S3 archive |
 | Per sink | Table, operation and row filters; column selection, masks, keyed hashes, renames; whole transactions; batching and rate limits; poison change handling |
@@ -505,6 +506,48 @@ and a `reset` object (old and new LSN, system id, timeline, reason), even
 with a table filter: changes between the two positions may be missing or
 repeated. In Go it is `client.OpSourceReset`.
 
+## MySQL
+
+A cluster can read MySQL 8.0 or later instead of Postgres (design D35).
+The server needs GTIDs and full row metadata in the binlog:
+
+```ini
+# my.cnf
+gtid_mode = ON
+enforce_gtid_consistency = ON
+binlog_format = ROW            # the default
+binlog_row_image = FULL        # the default
+binlog_row_metadata = FULL
+```
+
+```sql
+CREATE USER 'curntvalv'@'%' IDENTIFIED BY '...';
+GRANT REPLICATION SLAVE ON *.* TO 'curntvalv'@'%';
+```
+
+```bash
+curntvalv server ... --mysql-url 'mysql://curntvalv:...@db:3306/shop'   # every table of shop
+curntvalv server ... --mysql-url 'mysql://curntvalv:...@db:3306/' \
+    --mysql-tables 'shop.orders,crm.*'                                  # or patterns
+```
+
+Everything after the source is the same as with Postgres: sinks, filters,
+subscribers and the JSON form. Values are written as their Postgres
+counterparts (`int unsigned` as bigint, `datetime` as timestamp, `json` as
+jsonb, blobs as bytea, ...), so a ClickHouse mirror table gets typed
+columns; `columns[].source_type` in a schema event keeps the MySQL type.
+Each change carries its transaction's `gtid`; `lsn` is a number the cluster
+gives each transaction, in commit order.
+
+MySQL has no replication slot: it keeps binlogs for
+`binlog_expire_logs_seconds` (30 days by default) whoever reads them. The
+cluster stores which GTIDs it has read, so a new leader, or a MySQL replica
+promoted with the same GTIDs, continues exactly where the last one
+stopped. If the server purged binlogs the cluster had not read, or lacks
+transactions it stored, ingest stops and `status` says why. Backfill and
+`source reset` are not available for MySQL yet; MariaDB is not supported
+yet.
+
 ## Dashboard and metrics
 
 Every node serves HTTP on `--http-listen` (default `127.0.0.1:8080`; an
@@ -564,6 +607,7 @@ curntvalv status
 make test    # go vet + go test -race
 make build   # builds ./bin/curntvalv
 make test-pg # the same, plus the Postgres tests (starts Postgres in Docker)
+make test-mysql # the same, plus the MySQL tests (starts MySQL 8.4 in Docker)
 make test-ch # the same, plus the ClickHouse tests (starts ClickHouse in Docker)
 make test-sinks # the same, plus NATS, Redis, Meilisearch and Kafka (in Docker)
 make test-ext # with all of them

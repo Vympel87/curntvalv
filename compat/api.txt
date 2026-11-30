@@ -66,10 +66,12 @@ field curntvalv.v1.ChangeEvent 5 xid uint32
 field curntvalv.v1.ChangeEvent 6 commit_time_us int64
 field curntvalv.v1.ChangeEvent 7 event curntvalv.v1.Event
 field curntvalv.v1.ChangeEvent 8 tx_changes uint32
+field curntvalv.v1.ChangeEvent 9 gtid string
 field curntvalv.v1.Column 1 name string
 field curntvalv.v1.Column 2 type_oid uint32
 field curntvalv.v1.Column 3 type_modifier int32
 field curntvalv.v1.Column 4 key bool
+field curntvalv.v1.Column 5 source_type string
 field curntvalv.v1.CommitSubscriptionRequest 1 name string
 field curntvalv.v1.CommitSubscriptionRequest 2 generation uint64
 field curntvalv.v1.CommitSubscriptionRequest 3 offset uint64
@@ -198,6 +200,7 @@ field curntvalv.v1.StatusResponse 15 backfills repeated curntvalv.v1.Backfill
 field curntvalv.v1.StatusResponse 16 members repeated curntvalv.v1.Member
 field curntvalv.v1.StatusResponse 17 config_index uint64
 field curntvalv.v1.StatusResponse 18 subscriptions repeated curntvalv.v1.SubscriptionStatus
+field curntvalv.v1.StatusResponse 19 source_kind string
 field curntvalv.v1.StatusResponse 2 term uint64
 field curntvalv.v1.StatusResponse 3 state string
 field curntvalv.v1.StatusResponse 4 leader uint64
@@ -232,6 +235,8 @@ field curntvalv.v1.SubscriptionStatus 5 lag uint64
 field curntvalv.v1.TxBatch 1 commit_lsn uint64
 field curntvalv.v1.TxBatch 10 timeline uint32
 field curntvalv.v1.TxBatch 11 backfill curntvalv.v1.BackfillChunk
+field curntvalv.v1.TxBatch 12 gtid string
+field curntvalv.v1.TxBatch 13 gtid_set optional string
 field curntvalv.v1.TxBatch 2 end_lsn uint64
 field curntvalv.v1.TxBatch 3 commit_time_us int64
 field curntvalv.v1.TxBatch 4 xid uint32

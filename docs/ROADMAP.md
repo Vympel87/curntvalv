@@ -88,11 +88,19 @@ Done: M0–M7 (v0.1.0), v0.2.0 to v0.10.0, v1.0.0.
 - README: drop the early-development warning; a new demo GIF recorded from
   a script in the repo (`docs/demo.tape`), so it can be made again (done)
 
-## After 1.0
+## v1.1: MySQL source (next)
 
-- More sources than Postgres. Every database captures changes its own
-  way, so each is a source of its own next to `internal/source/pg`, with
-  positions, failover and backfill worked out for it: MySQL and MariaDB
-  (binlog, GTIDs) first, then SQL Server (CDC tables) and others as asked.
-  The log, sinks and subscribers stay as they are; LSN-based fields of the
-  JSON form get a source-neutral counterpart.
+- MySQL 8.0+ binlog with GTIDs, exactly-once across leader changes and
+  MySQL failover, types mapped to their Postgres counterparts (design
+  D35) (done)
+- Backfill for MySQL: chunks between watermarks written to a table, as
+  for Postgres (D17)
+- `source reset` for MySQL (accept a gap after purged binlogs)
+
+## After 1.1
+
+- MariaDB (its own GTID format), then SQL Server (CDC tables) and other
+  databases as asked. Every database captures changes its own way, so
+  each is a source of its own next to `internal/source/pg` and
+  `internal/source/mysql`; the log, sinks and subscribers stay as they
+  are.

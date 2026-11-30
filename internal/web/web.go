@@ -157,6 +157,7 @@ type nodeView struct {
 
 type pipelineView struct {
 	Node        uint64         `json:"node"`
+	SourceKind  string         `json:"source_kind,omitempty"`
 	SourceState string         `json:"source_state"`
 	SourceError string         `json:"source_error"`
 	Sinks       []sinkView     `json:"sinks"`
@@ -268,7 +269,7 @@ func backfills(st *pb.StatusResponse) []backfillView {
 }
 
 func pipeline(st *pb.StatusResponse) *pipelineView {
-	p := &pipelineView{Node: st.GetId(), SourceState: st.GetSourceState(), SourceError: st.GetSourceError(), Sinks: []sinkView{},
+	p := &pipelineView{Node: st.GetId(), SourceKind: st.GetSourceKind(), SourceState: st.GetSourceState(), SourceError: st.GetSourceError(), Sinks: []sinkView{},
 		Backfills: backfills(st)}
 	for _, k := range st.GetSinks() {
 		p.Sinks = append(p.Sinks, sinkView{Name: k.GetName(), Type: k.GetType(), Policy: k.GetPolicy(), State: k.GetState(),

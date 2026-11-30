@@ -250,6 +250,7 @@ func addChange(resp *pb.SubscribeResponse, c event.Change, sentSchemas map[uint6
 		CommitTimeUs: c.CommitTimeUs,
 		Event:        c.Event,
 		TxChanges:    c.TxChanges,
+		Gtid:         c.GTID,
 	}
 	n := proto.Size(ce)
 	if id := c.Event.GetSchemaId(); c.Schema != nil && !sentSchemas[id] {

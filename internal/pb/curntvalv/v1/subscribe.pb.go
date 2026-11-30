@@ -446,7 +446,10 @@ type ChangeEvent struct {
 	Event        *Event `protobuf:"bytes,7,opt,name=event,proto3" json:"event,omitempty"`
 	// With transactions: how many changes of this transaction the stream
 	// sends. 0 for a change that stands alone (design D30).
-	TxChanges     uint32 `protobuf:"varint,8,opt,name=tx_changes,json=txChanges,proto3" json:"tx_changes,omitempty"`
+	TxChanges uint32 `protobuf:"varint,8,opt,name=tx_changes,json=txChanges,proto3" json:"tx_changes,omitempty"`
+	// MySQL source (design D35): the transaction's GTID, "uuid:number".
+	// commit_lsn is then a number the cluster gives each transaction.
+	Gtid          string `protobuf:"bytes,9,opt,name=gtid,proto3" json:"gtid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -537,6 +540,13 @@ func (x *ChangeEvent) GetTxChanges() uint32 {
 	return 0
 }
 
+func (x *ChangeEvent) GetGtid() string {
+	if x != nil {
+		return x.Gtid
+	}
+	return ""
+}
+
 var File_curntvalv_v1_subscribe_proto protoreflect.FileDescriptor
 
 const file_curntvalv_v1_subscribe_proto_rawDesc = "" +
@@ -571,7 +581,7 @@ const file_curntvalv_v1_subscribe_proto_rawDesc = "" +
 	"next_index\x18\x03 \x01(\x04R\tnextIndex\x1aP\n" +
 	"\fSchemasEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x04R\x03key\x12*\n" +
-	"\x05value\x18\x02 \x01(\v2\x14.curntvalv.v1.SchemaR\x05value:\x028\x01\"\xe6\x01\n" +
+	"\x05value\x18\x02 \x01(\v2\x14.curntvalv.v1.SchemaR\x05value:\x028\x01\"\xfa\x01\n" +
 	"\vChangeEvent\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
 	"\x05index\x18\x02 \x01(\x04R\x05index\x12\x1d\n" +
@@ -582,7 +592,8 @@ const file_curntvalv_v1_subscribe_proto_rawDesc = "" +
 	"\x0ecommit_time_us\x18\x06 \x01(\x03R\fcommitTimeUs\x12)\n" +
 	"\x05event\x18\a \x01(\v2\x13.curntvalv.v1.EventR\x05event\x12\x1d\n" +
 	"\n" +
-	"tx_changes\x18\b \x01(\rR\ttxChanges*w\n" +
+	"tx_changes\x18\b \x01(\rR\ttxChanges\x12\x12\n" +
+	"\x04gtid\x18\t \x01(\tR\x04gtid*w\n" +
 	"\x11SubscriptionStart\x12\"\n" +
 	"\x1eSUBSCRIPTION_START_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bSUBSCRIPTION_START_EARLIEST\x10\x01\x12\x1d\n" +

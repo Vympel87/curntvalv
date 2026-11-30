@@ -97,4 +97,7 @@ message ChangeEvent {
   // With transactions: how many changes of this transaction the stream
   // sends. 0 for a change that stands alone (design D30).
   uint32 tx_changes = 8;
+  // MySQL source (design D35): the transaction's GTID, "uuid:number".
+  // commit_lsn is then a number the cluster gives each transaction.
+  string gtid = 9;
 }

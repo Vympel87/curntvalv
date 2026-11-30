@@ -268,7 +268,7 @@ func (SubscriptionCommand_Action) EnumDescriptor() ([]byte, []int) {
 	return file_curntvalv_v1_event_proto_rawDescGZIP(), []int{11, 0}
 }
 
-// TxBatch holds the row changes of one Postgres transaction, or a part of it.
+// TxBatch holds the row changes of one source transaction, or a part of it.
 // A large transaction is split into several batches with consecutive event
 // sequence numbers; only the last one has final = true (design D1).
 type TxBatch struct {
@@ -294,7 +294,15 @@ type TxBatch struct {
 	Timeline uint32 `protobuf:"varint,10,opt,name=timeline,proto3" json:"timeline,omitempty"`
 	// Set when the events are a backfill chunk (design D17): rows read from
 	// the table, stored at the position of the chunk's high watermark.
-	Backfill      *BackfillChunk `protobuf:"bytes,11,opt,name=backfill,proto3" json:"backfill,omitempty"`
+	Backfill *BackfillChunk `protobuf:"bytes,11,opt,name=backfill,proto3" json:"backfill,omitempty"`
+	// MySQL source (design D35). commit_lsn and end_lsn are then a counter
+	// the cluster assigns, one per transaction, and gtid is the
+	// transaction's "uuid:number". A batch without events that only moves
+	// the position has no gtid but gtid_set: every transaction the source
+	// has read so far, stored or skipped, in MySQL's text form (possibly
+	// empty: the first position of a server without transactions).
+	Gtid          string  `protobuf:"bytes,12,opt,name=gtid,proto3" json:"gtid,omitempty"`
+	GtidSet       *string `protobuf:"bytes,13,opt,name=gtid_set,json=gtidSet,proto3,oneof" json:"gtid_set,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -404,6 +412,20 @@ func (x *TxBatch) GetBackfill() *BackfillChunk {
 		return x.Backfill
 	}
 	return nil
+}
+
+func (x *TxBatch) GetGtid() string {
+	if x != nil {
+		return x.Gtid
+	}
+	return ""
+}
+
+func (x *TxBatch) GetGtidSet() string {
+	if x != nil && x.GtidSet != nil {
+		return *x.GtidSet
+	}
+	return ""
 }
 
 // BackfillChunk is the progress a backfill batch makes. The state machine
@@ -1037,7 +1059,11 @@ type Column struct {
 	TypeOid      uint32                 `protobuf:"varint,2,opt,name=type_oid,json=typeOid,proto3" json:"type_oid,omitempty"`
 	TypeModifier int32                  `protobuf:"varint,3,opt,name=type_modifier,json=typeModifier,proto3" json:"type_modifier,omitempty"`
 	// Part of the replica identity key.
-	Key           bool `protobuf:"varint,4,opt,name=key,proto3" json:"key,omitempty"`
+	Key bool `protobuf:"varint,4,opt,name=key,proto3" json:"key,omitempty"`
+	// The column's type in the source database when it is not Postgres
+	// (design D35), e.g. "int unsigned" or "datetime(3)"; type_oid is then
+	// the Postgres type its values are written as.
+	SourceType    string `protobuf:"bytes,5,opt,name=source_type,json=sourceType,proto3" json:"source_type,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1098,6 +1124,13 @@ func (x *Column) GetKey() bool {
 		return x.Key
 	}
 	return false
+}
+
+func (x *Column) GetSourceType() string {
+	if x != nil {
+		return x.SourceType
+	}
+	return ""
 }
 
 // Subscription is the replicated state of a named subscription (design
@@ -1344,7 +1377,7 @@ var File_curntvalv_v1_event_proto protoreflect.FileDescriptor
 
 const file_curntvalv_v1_event_proto_rawDesc = "" +
 	"\n" +
-	"\x18curntvalv/v1/event.proto\x12\fcurntvalv.v1\"\xfb\x02\n" +
+	"\x18curntvalv/v1/event.proto\x12\fcurntvalv.v1\"\xbc\x03\n" +
 	"\aTxBatch\x12\x1d\n" +
 	"\n" +
 	"commit_lsn\x18\x01 \x01(\x04R\tcommitLsn\x12\x17\n" +
@@ -1358,7 +1391,10 @@ const file_curntvalv_v1_event_proto_rawDesc = "" +
 	"\tsystem_id\x18\t \x01(\x04R\bsystemId\x12\x1a\n" +
 	"\btimeline\x18\n" +
 	" \x01(\rR\btimeline\x127\n" +
-	"\bbackfill\x18\v \x01(\v2\x1b.curntvalv.v1.BackfillChunkR\bbackfill\"\x81\x01\n" +
+	"\bbackfill\x18\v \x01(\v2\x1b.curntvalv.v1.BackfillChunkR\bbackfill\x12\x12\n" +
+	"\x04gtid\x18\f \x01(\tR\x04gtid\x12\x1e\n" +
+	"\bgtid_set\x18\r \x01(\tH\x00R\agtidSet\x88\x01\x01B\v\n" +
+	"\t_gtid_set\"\x81\x01\n" +
 	"\rBackfillChunk\x12\x14\n" +
 	"\x05table\x18\x01 \x01(\tR\x05table\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\x04R\x02id\x12\x1b\n" +
@@ -1406,12 +1442,14 @@ const file_curntvalv_v1_event_proto_rawDesc = "" +
 	"\tnamespace\x18\x03 \x01(\tR\tnamespace\x12\x12\n" +
 	"\x04name\x18\x04 \x01(\tR\x04name\x12)\n" +
 	"\x10replica_identity\x18\x05 \x01(\rR\x0freplicaIdentity\x12.\n" +
-	"\acolumns\x18\x06 \x03(\v2\x14.curntvalv.v1.ColumnR\acolumns\"n\n" +
+	"\acolumns\x18\x06 \x03(\v2\x14.curntvalv.v1.ColumnR\acolumns\"\x8f\x01\n" +
 	"\x06Column\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x19\n" +
 	"\btype_oid\x18\x02 \x01(\rR\atypeOid\x12#\n" +
 	"\rtype_modifier\x18\x03 \x01(\x05R\ftypeModifier\x12\x10\n" +
-	"\x03key\x18\x04 \x01(\bR\x03key\"\x93\x01\n" +
+	"\x03key\x18\x04 \x01(\bR\x03key\x12\x1f\n" +
+	"\vsource_type\x18\x05 \x01(\tR\n" +
+	"sourceType\"\x93\x01\n" +
 	"\fSubscription\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
 	"\x06offset\x18\x02 \x01(\x04R\x06offset\x12\x1e\n" +
@@ -1520,6 +1558,7 @@ func file_curntvalv_v1_event_proto_init() {
 	if File_curntvalv_v1_event_proto != nil {
 		return
 	}
+	file_curntvalv_v1_event_proto_msgTypes[0].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

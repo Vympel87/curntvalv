@@ -21,6 +21,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/Vympel87/curntvalv/internal/gtid"
 	pb "github.com/Vympel87/curntvalv/internal/pb/curntvalv/v1"
 	"github.com/Vympel87/curntvalv/internal/raft"
 )
@@ -51,7 +52,7 @@ const (
 	// MaxValueSize is the largest allowed value in bytes.
 	MaxValueSize = 1 << 20
 
-	snapshotVersion = 8
+	snapshotVersion = 9
 )
 
 var (
@@ -110,9 +111,12 @@ func readBytes(b []byte) (v, rest []byte, ok bool) {
 // Snapshot and Restore are called by the Raft goroutine; Get and the other
 // readers may be called concurrently from anywhere.
 type FSM struct {
-	mu      sync.RWMutex
-	kv      map[string][]byte
-	src     SourceState
+	mu  sync.RWMutex
+	kv  map[string][]byte
+	src SourceState
+	// gtids is the MySQL source position (design D35): every transaction
+	// stored or skipped. src.GTIDSet is its text form, kept in step.
+	gtids   gtid.Set
 	schemas map[uint64]*pb.Schema
 	sinks   map[string]SinkPosition
 	// backfills by table ("namespace.name"), design D17.
@@ -255,14 +259,15 @@ func (f *FSM) AppliedIndex() uint64 {
 //	| backfill count uvarint | backfill* |
 //	| subscription count uvarint | subscription* |
 //	| skip count uvarint | (sink name, total u64, n uvarint, skip*)* |   (v8)
+//	| gtid set | partial gtid |                                        (v9)
 //
 // with keys in sorted order, schemas in id order, sinks in name order, and
 // backfills in table order, subscriptions in name order, and each key,
 // value, schema, backfill, subscription (protobuf) and sink name
 // length-prefixed. A snapshot is written in the oldest version that holds
 // its state, so nodes of the previous release can still install it during
-// a rolling upgrade: version 8 only when sinks skipped changes (design
-// D28), else 7. Version 6 (without subscriptions), 5 (without backfills), 4
+// a rolling upgrade: version 9 only with a MySQL source position (design
+// D35), else 8 only when sinks skipped changes (design D28), else 7. Version 6 (without subscriptions), 5 (without backfills), 4
 // (without system_id and timeline), 3 (sinks without generation) and 2
 // (without the sink section) are still restored.
 func (f *FSM) Snapshot() ([]byte, error) {
@@ -338,7 +343,8 @@ func (f *FSM) Snapshot() ([]byte, error) {
 		}
 		b = appendBytes(b, sb)
 	}
-	if len(f.skips) == 0 {
+	mysql := f.src.MySQL
+	if len(f.skips) == 0 && !mysql {
 		b[0] = 7
 		return b, nil
 	}
@@ -361,6 +367,12 @@ func (f *FSM) Snapshot() ([]byte, error) {
 			b = appendBytes(b, sb)
 		}
 	}
+	if !mysql {
+		b[0] = 8
+		return b, nil
+	}
+	b = appendBytes(b, []byte(f.src.GTIDSet))
+	b = appendBytes(b, []byte(f.src.PartialGTID))
 	return b, nil
 }
 
@@ -528,11 +540,29 @@ func (f *FSM) Restore(b []byte) error {
 			rest = r
 		}
 	}
+	var gtids gtid.Set
+	if b[0] >= 9 {
+		set, r, ok := readBytes(rest)
+		if !ok {
+			return fmt.Errorf("%w: truncated snapshot", ErrCorrupt)
+		}
+		partial, r, ok := readBytes(r)
+		if !ok {
+			return fmt.Errorf("%w: truncated snapshot", ErrCorrupt)
+		}
+		var err error
+		if gtids, err = gtid.Parse(string(set)); err != nil {
+			return fmt.Errorf("%w: snapshot gtid set: %v", ErrCorrupt, err)
+		}
+		src.MySQL, src.GTIDSet, src.PartialGTID = true, gtids.String(), string(partial)
+		rest = r
+	}
 	if len(rest) != 0 {
 		return fmt.Errorf("%w: trailing bytes in snapshot", ErrCorrupt)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.gtids = gtids
 	f.kv, f.src, f.schemas, f.sinks, f.lastChange, f.backfills, f.subs, f.skips = kv, src, schemas, sinks, lastChange, backfills, subs, skips
 	f.setApplied(applied)
 	return nil

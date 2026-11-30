@@ -46,6 +46,7 @@ import (
 	"github.com/Vympel87/curntvalv/internal/security"
 	"github.com/Vympel87/curntvalv/internal/server"
 	"github.com/Vympel87/curntvalv/internal/sink"
+	mysqlsource "github.com/Vympel87/curntvalv/internal/source/mysql"
 	pgsource "github.com/Vympel87/curntvalv/internal/source/pg"
 	"github.com/Vympel87/curntvalv/internal/transport"
 	"github.com/Vympel87/curntvalv/internal/wal"
@@ -242,7 +243,8 @@ type serverConfig struct {
 	listen   string
 	noSync   bool
 	logLevel slog.Level
-	pg       pgsource.Config // pg.URL empty: no Postgres source
+	pg       pgsource.Config    // pg.URL empty: no Postgres source
+	mysql    mysqlsource.Config // mysql.URL empty: no MySQL source
 	sinks    []sinkSpec
 	// retention without Block; the block sinks come from sinks.
 	retention    retention.Config
@@ -281,6 +283,9 @@ func parseServerFlags(args []string, stderr io.Writer, getenv func(string) strin
 	pgURL := fs.String("pg-url", getenv("CURNTVALV_PG_URL"), "Postgres connection URL to capture changes from (env CURNTVALV_PG_URL; empty = no source)")
 	pgSlot := fs.String("pg-slot", "curntvalv", "logical replication slot (created on a new cluster)")
 	pgPub := fs.String("pg-publication", "curntvalv", "Postgres publication to read (must exist)")
+	mysqlURL := fs.String("mysql-url", getenv("CURNTVALV_MYSQL_URL"), "MySQL URL to capture changes from instead, mysql://USER:PASSWORD@HOST:PORT/DATABASE[?tls=true|skip-verify]\n(env CURNTVALV_MYSQL_URL; needs gtid_mode=ON, binlog_row_metadata=FULL; design D35)")
+	mysqlTables := fs.String("mysql-tables", "", "tables the MySQL source captures, DB.TABLE patterns with *, comma-separated (default: every table of the URL's database)")
+	mysqlServerID := fs.Uint("mysql-server-id", mysqlsource.DefaultServerID, "replica server_id the MySQL source reads the binlog with; unlike any real replica's")
 	backfillInitial := fs.Bool("backfill-initial", false, "when the cluster starts from nothing, also copy the existing rows of every published table with a primary key into the log")
 	tlsCert := fs.String("tls-cert", "", "this node's TLS certificate (PEM); with --tls-key and --tls-ca enables TLS, mutual between nodes")
 	tlsKey := fs.String("tls-key", "", "key of --tls-cert (PEM)")
@@ -344,6 +349,7 @@ func parseServerFlags(args []string, stderr io.Writer, getenv func(string) strin
 		noSync:     *noSync,
 		logLevel:   level,
 		pg:         pgsource.Config{URL: *pgURL, Slot: *pgSlot, Publication: *pgPub, BackfillInitial: *backfillInitial},
+		mysql:      mysqlsource.Config{URL: *mysqlURL, ServerID: uint32(*mysqlServerID)},
 		httpListen: *httpListen,
 		tlsCert:    *tlsCert,
 		tlsKey:     *tlsKey,
@@ -351,6 +357,26 @@ func parseServerFlags(args []string, stderr io.Writer, getenv func(string) strin
 		token:      getenv("CURNTVALV_AUTH_TOKEN"),
 		check:      *check,
 		warnings:   warnings,
+	}
+	if *mysqlURL != "" {
+		switch {
+		case *pgURL != "":
+			return serverConfig{}, usageErr("--pg-url and --mysql-url: a cluster reads one source")
+		case *backfillInitial:
+			return serverConfig{}, usageErr("--backfill-initial is not available with --mysql-url yet")
+		case *mysqlServerID == 0 || *mysqlServerID > 1<<32-1:
+			return serverConfig{}, usageErr("--mysql-server-id must be between 1 and 4294967295")
+		}
+		for t := range strings.SplitSeq(*mysqlTables, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				cfg.mysql.Tables = append(cfg.mysql.Tables, t)
+			}
+		}
+		if _, err := mysqlsource.New(cfg.mysql, nil, nil); err != nil {
+			return serverConfig{}, usageErr("--mysql-url: %v", err)
+		}
+	} else if *mysqlTables != "" {
+		return serverConfig{}, usageErr("--mysql-tables needs --mysql-url")
 	}
 	if n := countSet(*tlsCert, *tlsKey, *tlsCA); n != 0 && n != 3 {
 		return serverConfig{}, usageErr("--tls-cert, --tls-key and --tls-ca go together")
@@ -481,13 +507,24 @@ func runServer(ctx context.Context, cfg serverConfig, logger *slog.Logger) error
 		return err
 	}
 
-	var src *pgsource.Source
-	if cfg.pg.URL != "" {
+	var src changeSource // nil without a source
+	switch {
+	case cfg.pg.URL != "":
 		pgCfg := cfg.pg
 		pgCfg.Logger = logger
-		if src, err = pgsource.New(pgCfg, node, meta); err != nil {
+		s, err := pgsource.New(pgCfg, node, meta)
+		if err != nil {
 			return err
 		}
+		src = pgSource{s}
+	case cfg.mysql.URL != "":
+		myCfg := cfg.mysql
+		myCfg.Logger = logger
+		s, err := mysqlsource.New(myCfg, node, meta)
+		if err != nil {
+			return err
+		}
+		src = mysqlSource{s}
 	}
 	reader := event.NewReader(node, meta)
 	var runners []*sink.Runner
@@ -513,7 +550,7 @@ func runServer(ctx context.Context, cfg serverConfig, logger *slog.Logger) error
 	raftSrv := transport.NewServer(cfg.raft.ID, cfg.peers, node)
 	pb.RegisterRaftServiceServer(gs, raftSrv)
 	health := nodeHealth{src: src, runners: runners, specs: cfg.sinks, ret: ret, retCfg: retCfg, log: log}
-	var resetter server.Source // a nil *Source must stay a nil interface
+	var resetter server.Source // nil without a source
 	if src != nil {
 		resetter = src
 	}
@@ -600,7 +637,7 @@ func runServer(ctx context.Context, cfg serverConfig, logger *slog.Logger) error
 		go func() {
 			defer wg.Done()
 			if err := src.Run(ctx); err != nil {
-				errc <- fmt.Errorf("postgres source: %w", err)
+				errc <- fmt.Errorf("source: %w", err)
 			}
 		}()
 	}
@@ -618,7 +655,7 @@ func runServer(ctx context.Context, cfg serverConfig, logger *slog.Logger) error
 		sinkNames[i] = sp.name
 	}
 	logger.Info("curntvalv node started", "version", appVersion(), "listen", cfg.listen, "http", cfg.httpListen, "data_dir", cfg.dataDir,
-		"peers", cfg.peers, "postgres_source", src != nil, "sinks", sinkNames,
+		"peers", cfg.peers, "source", sourceKind(cfg), "sinks", sinkNames,
 		"retention_age", retCfg.MaxAge, "retention_bytes", retCfg.MaxBytes, "retention_block", retCfg.Block,
 		"tls", srvTLS != nil, "auth_token", cfg.token != "")
 

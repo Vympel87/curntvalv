@@ -17,7 +17,6 @@ import (
 	"github.com/Vympel87/curntvalv/internal/retention"
 	"github.com/Vympel87/curntvalv/internal/server"
 	"github.com/Vympel87/curntvalv/internal/sink"
-	pgsource "github.com/Vympel87/curntvalv/internal/source/pg"
 	"github.com/Vympel87/curntvalv/internal/wal"
 	"github.com/Vympel87/curntvalv/internal/web"
 )
@@ -388,7 +387,7 @@ func (r *repeatFlag) Set(v string) error {
 // nodeHealth implements server.Health over this node's source, sinks and
 // log retention.
 type nodeHealth struct {
-	src     *pgsource.Source // nil without a Postgres source
+	src     changeSource // nil without a source
 	runners []*sink.Runner
 	specs   []sinkSpec // same order as runners
 	ret     *retention.Policy
@@ -396,11 +395,12 @@ type nodeHealth struct {
 	log     *wal.Log
 }
 
-func (h nodeHealth) Source() (string, string) {
+func (h nodeHealth) Source() (string, string, string) {
 	if h.src == nil {
-		return "", ""
+		return "", "", ""
 	}
-	return h.src.Health()
+	state, lastErr := h.src.Health()
+	return h.src.kind(), state, lastErr
 }
 
 func (h nodeHealth) Sinks() []*pb.SinkStatus {
@@ -434,7 +434,7 @@ func (h nodeHealth) Retention() *pb.RetentionStatus {
 }
 
 // counters collects the event counters of this node for /metrics.
-func counters(ctx context.Context, node *raft.Node, src *pgsource.Source, sub *server.Subscribe) web.Counters {
+func counters(ctx context.Context, node *raft.Node, src changeSource, sub *server.Subscribe) web.Counters {
 	var c web.Counters
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
@@ -443,8 +443,7 @@ func counters(ctx context.Context, node *raft.Node, src *pgsource.Source, sub *s
 		c.Elections, c.BecameLeader, c.SnapshotsTaken, c.SnapshotsInstalled = rc.Elections, rc.BecameLeader, rc.SnapshotsTaken, rc.SnapshotsInstalled
 	}
 	if src != nil {
-		ss := src.Stats()
-		c.SourceBatches, c.SourceTransactions, c.SourceEvents = ss.Batches, ss.Transactions, ss.Events
+		c.SourceBatches, c.SourceTransactions, c.SourceEvents = src.counts()
 	}
 	ss := sub.Stats()
 	c.SubscribeStreams, c.SubscribeSent = ss.Active, ss.Sent

@@ -4,7 +4,7 @@ package curntvalv.v1;
 
 option go_package = "github.com/Vympel87/curntvalv/internal/pb/curntvalv/v1;pb";
 
-// TxBatch holds the row changes of one Postgres transaction, or a part of it.
+// TxBatch holds the row changes of one source transaction, or a part of it.
 // A large transaction is split into several batches with consecutive event
 // sequence numbers; only the last one has final = true (design D1).
 message TxBatch {
@@ -30,6 +30,14 @@ message TxBatch {
   // Set when the events are a backfill chunk (design D17): rows read from
   // the table, stored at the position of the chunk's high watermark.
   BackfillChunk backfill = 11;
+  // MySQL source (design D35). commit_lsn and end_lsn are then a counter
+  // the cluster assigns, one per transaction, and gtid is the
+  // transaction's "uuid:number". A batch without events that only moves
+  // the position has no gtid but gtid_set: every transaction the source
+  // has read so far, stored or skipped, in MySQL's text form (possibly
+  // empty: the first position of a server without transactions).
+  string gtid = 12;
+  optional string gtid_set = 13;
 }
 
 // BackfillChunk is the progress a backfill batch makes. The state machine
@@ -175,6 +183,10 @@ message Column {
   int32 type_modifier = 3;
   // Part of the replica identity key.
   bool key = 4;
+  // The column's type in the source database when it is not Postgres
+  // (design D35), e.g. "int unsigned" or "datetime(3)"; type_oid is then
+  // the Postgres type its values are written as.
+  string source_type = 5;
 }
 
 // Subscription is the replicated state of a named subscription (design

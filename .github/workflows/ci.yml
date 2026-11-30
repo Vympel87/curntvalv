@@ -67,6 +67,7 @@ jobs:
       CURNTVALV_TEST_S3_ENDPOINT: http://localhost:8333
       CURNTVALV_TEST_CH_URL: http://default:curntvalv@localhost:8123
       CURNTVALV_TEST_PG_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+      CURNTVALV_TEST_MYSQL_URL: mysql://root:curntvalv@127.0.0.1:3306/
     steps:
       - name: Enable logical replication in the Postgres service
         run: |
@@ -79,6 +80,13 @@ jobs:
       # Service containers cannot take command arguments, and NATS needs -js.
       - name: Start NATS with JetStream
         run: docker run -d --name nats -p 4222:4222 nats:2.10 -js
+      # MySQL with GTIDs and full row metadata (design D35); like NATS it
+      # needs command arguments.
+      - name: Start MySQL
+        run: |
+          docker run -d --name mysql -p 3306:3306 -e MYSQL_ROOT_PASSWORD=curntvalv mysql:8.4 \
+            --gtid-mode=ON --enforce-gtid-consistency=ON --binlog-row-metadata=FULL
+          until docker exec mysql mysql -uroot -pcurntvalv -h127.0.0.1 -e 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
       - uses: actions/checkout@v4
       # An S3-compatible store that checks signatures, with a test bucket.
       - name: Start SeaweedFS S3

@@ -30,6 +30,8 @@ type Change struct {
 	// D30): how many changes of this transaction the sink receives, all in
 	// one delivery. 0 means unknown.
 	TxChanges uint32
+	// GTID is the transaction's MySQL GTID (design D35), "" for Postgres.
+	GTID string
 }
 
 // ID returns the idempotency key of the change (design D4): the commit LSN
@@ -107,6 +109,9 @@ type JSON struct {
 	// TxChanges is how many changes of the transaction this sink receives,
 	// when it delivers whole transactions (design D30).
 	TxChanges uint32 `json:"tx_changes,omitempty"`
+	// GTID is the MySQL transaction (design D35); lsn then shows the
+	// number the cluster gave the transaction.
+	GTID string `json:"gtid,omitempty"`
 	// Columns is the new table definition of op schema (design D31).
 	Columns []ColumnJSON `json:"columns,omitempty"`
 	// Reset is set for op source_reset: an operator moved the source
@@ -125,6 +130,10 @@ type ColumnJSON struct {
 	TypeOID      uint32 `json:"type_oid"`
 	TypeModifier int32  `json:"type_modifier"`
 	Key          bool   `json:"key,omitempty"`
+	// SourceType is the column's type in MySQL, e.g. "int unsigned"; the
+	// other fields describe the Postgres type its values are written as
+	// (design D35).
+	SourceType string `json:"source_type,omitempty"`
 }
 
 // typeNames names common Postgres types by OID.
@@ -132,7 +141,7 @@ var typeNames = map[uint32]string{
 	16: "boolean", 17: "bytea", 20: "bigint", 21: "smallint", 23: "integer", 25: "text", 114: "json",
 	700: "real", 701: "double precision", 1042: "character", 1043: "character varying", 1082: "date",
 	1083: "time without time zone", 1114: "timestamp without time zone", 1184: "timestamp with time zone",
-	1186: "interval", 1266: "time with time zone", 1700: "numeric", 2950: "uuid", 3802: "jsonb",
+	1186: "interval", 1266: "time with time zone", 1562: "bit varying", 1700: "numeric", 2950: "uuid", 3802: "jsonb",
 }
 
 // ResetJSON is the JSON form of a source reset. System identifiers are
@@ -162,6 +171,7 @@ func (c Change) JSON() JSON {
 		Table:      c.Table(),
 		Op:         c.Op(),
 		TxChanges:  c.TxChanges,
+		GTID:       c.GTID,
 	}
 	if r := c.Event.GetSourceReset(); c.IsSourceReset() && r != nil {
 		j.Reset = &ResetJSON{
@@ -174,7 +184,7 @@ func (c Change) JSON() JSON {
 		j.Columns = make([]ColumnJSON, len(cols))
 		for i, col := range cols {
 			j.Columns[i] = ColumnJSON{Name: col.GetName(), Type: typeNames[col.GetTypeOid()], TypeOID: col.GetTypeOid(),
-				TypeModifier: col.GetTypeModifier(), Key: col.GetKey()}
+				TypeModifier: col.GetTypeModifier(), Key: col.GetKey(), SourceType: col.GetSourceType()}
 		}
 	}
 	row := func(r *pb.Row) map[string]any {
@@ -259,6 +269,7 @@ func Changes(index uint64, tb *pb.TxBatch, lookup SchemaLookup, filter Filter) [
 			CommitTimeUs: tb.GetCommitTimeUs(),
 			Event:        ev,
 			Schema:       sc,
+			GTID:         tb.GetGtid(),
 		}
 		// A definition the batch carries is new to the log: announce it
 		// before its first change (design D31).

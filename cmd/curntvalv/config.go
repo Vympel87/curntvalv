@@ -28,6 +28,8 @@ func envShadow(key string) string {
 	switch key {
 	case "pg-url":
 		return "CURNTVALV_PG_URL"
+	case "mysql-url":
+		return "CURNTVALV_MYSQL_URL"
 	case "auth-token-file":
 		return "CURNTVALV_AUTH_TOKEN"
 	}
@@ -118,8 +120,9 @@ func applyConfigFile(fs *flag.FlagSet, path string, getenv func(string) string) 
 		if err := fs.Set(e.key, e.value); err != nil {
 			return nil, usageErr("%s:%d: %s: %v", path, e.line, e.key, err)
 		}
-		if e.key == "pg-url" && hasPassword(e.value) && worldReadable(path) {
-			warnings = append(warnings, path+" holds a Postgres password and other users can read it; chmod 600 it")
+		if (e.key == "pg-url" || e.key == "mysql-url") && hasPassword(e.value) && worldReadable(path) {
+			db := map[string]string{"pg-url": "Postgres", "mysql-url": "MySQL"}[e.key]
+			warnings = append(warnings, path+" holds a "+db+" password and other users can read it; chmod 600 it")
 		}
 	}
 	return warnings, nil

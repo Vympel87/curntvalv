@@ -1,4 +1,4 @@
-.PHONY: test build baseline bench proto test-pg pg-up pg-down test-ch ch-up ch-down test-sinks sinks-up sinks-down test-ext chaos failover-up failover-down test-failover test-upgrade
+.PHONY: test build baseline bench proto test-pg pg-up pg-down test-mysql mysql-up mysql-down test-ch ch-up ch-down test-sinks sinks-up sinks-down test-ext chaos failover-up failover-down test-failover test-upgrade
 
 test:
 	go vet ./...
@@ -44,6 +44,23 @@ pg-down:
 
 test-pg: pg-up
 	CURNTVALV_TEST_PG_URL='$(PG_TEST_URL)' $(MAKE) test
+
+# Tests that need MySQL read CURNTVALV_TEST_MYSQL_URL and are skipped
+# without it. test-mysql starts a throwaway MySQL 8.4 with GTIDs and full
+# row metadata (design D35).
+MYSQL_TEST_URL ?= mysql://root:curntvalv@127.0.0.1:53306/
+
+mysql-up:
+	@docker inspect curntvalv-test-mysql >/dev/null 2>&1 || docker run -d --name curntvalv-test-mysql \
+		-p 127.0.0.1:53306:3306 -e MYSQL_ROOT_PASSWORD=curntvalv mysql:8.4 \
+		--gtid-mode=ON --enforce-gtid-consistency=ON --binlog-row-metadata=FULL
+	@until docker exec curntvalv-test-mysql mysql -uroot -pcurntvalv -h127.0.0.1 -e 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
+
+mysql-down:
+	docker rm -f curntvalv-test-mysql
+
+test-mysql: mysql-up
+	CURNTVALV_TEST_MYSQL_URL='$(MYSQL_TEST_URL)' $(MAKE) test
 
 # Tests that need ClickHouse read CURNTVALV_TEST_CH_URL and are skipped
 # without it. test-ch starts a throwaway ClickHouse in Docker.
@@ -101,9 +118,10 @@ sinks-down:
 test-sinks: sinks-up
 	$(SINKS_ENV) $(MAKE) test
 
-# Everything, with Postgres, ClickHouse and the other sink targets.
-test-ext: pg-up ch-up sinks-up
-	CURNTVALV_TEST_PG_URL='$(PG_TEST_URL)' CURNTVALV_TEST_CH_URL='$(CH_TEST_URL)' $(SINKS_ENV) $(MAKE) test
+# Everything, with Postgres, MySQL, ClickHouse and the other sink targets.
+test-ext: pg-up mysql-up ch-up sinks-up
+	CURNTVALV_TEST_PG_URL='$(PG_TEST_URL)' CURNTVALV_TEST_MYSQL_URL='$(MYSQL_TEST_URL)' CURNTVALV_TEST_CH_URL='$(CH_TEST_URL)' \
+		$(SINKS_ENV) $(MAKE) test
 
 # Random fault injection against a real cluster and Postgres (design §5).
 # CHAOS_SEED=N repeats a run's fault schedule; CI runs it nightly for 30

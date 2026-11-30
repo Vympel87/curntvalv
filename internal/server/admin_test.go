@@ -106,7 +106,9 @@ func TestPutGetDelete(t *testing.T) {
 
 type fakeHealth struct{}
 
-func (fakeHealth) Source() (string, string) { return "retrying", "pg: connect: refused" }
+func (fakeHealth) Source() (string, string, string) {
+	return "postgres", "retrying", "pg: connect: refused"
+}
 func (fakeHealth) Sinks() []*pb.SinkStatus {
 	return []*pb.SinkStatus{{Name: "ch", Type: "clickhouse", State: "running"}, {Name: "new", Type: "webhook", State: "running"}}
 }

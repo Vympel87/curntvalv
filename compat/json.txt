@@ -5,10 +5,12 @@ change.before map[string]interface {} omitempty
 change.columns []event.ColumnJSON omitempty
 change.columns[].key bool omitempty
 change.columns[].name string
+change.columns[].source_type string omitempty
 change.columns[].type string omitempty
 change.columns[].type_modifier int32
 change.columns[].type_oid uint32
 change.commit_time string
+change.gtid string omitempty
 change.id string
 change.index uint64
 change.lsn string

@@ -11,6 +11,7 @@ field Change.After map[string]*string
 field Change.Before map[string]*string
 field Change.Columns []Column
 field Change.CommitTime time.Time
+field Change.GTID string
 field Change.ID string
 field Change.Index uint64
 field Change.LSN string
@@ -23,6 +24,7 @@ field Change.Unchanged []string
 field Change.Xid uint32
 field Column.Key bool
 field Column.Name string
+field Column.SourceType string
 field Column.Type string
 field Column.TypeModifier int32
 field Column.TypeOID uint32
@@ -54,10 +56,12 @@ json Change.before map[string]*string omitempty
 json Change.columns []client.Column omitempty
 json Change.columns[].key bool omitempty
 json Change.columns[].name string
+json Change.columns[].source_type string omitempty
 json Change.columns[].type string omitempty
 json Change.columns[].type_modifier int32
 json Change.columns[].type_oid uint32
 json Change.commit_time time.Time
+json Change.gtid string omitempty
 json Change.id string
 json Change.index uint64
 json Change.lsn string

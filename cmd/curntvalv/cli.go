@@ -197,7 +197,11 @@ func printPipeline(out io.Writer, st *pb.StatusResponse) {
 		fmt.Fprintln(out)
 	}
 	if st.GetSourceState() != "" {
-		fmt.Fprintf(out, "SOURCE postgres: %s", st.GetSourceState())
+		kind := st.GetSourceKind()
+		if kind == "" {
+			kind = "postgres" // a node before 1.1
+		}
+		fmt.Fprintf(out, "SOURCE %s: %s", kind, st.GetSourceState())
 		if st.GetSourceError() != "" {
 			fmt.Fprintf(out, " (%s)", st.GetSourceError())
 		}

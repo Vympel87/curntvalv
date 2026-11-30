@@ -43,9 +43,9 @@ type Meta interface {
 
 // Health reports this node's pipeline components for Status.
 type Health interface {
-	// Source returns the Postgres source's state ("" if there is none) and
-	// last error.
-	Source() (state, lastErr string)
+	// Source returns the source's kind ("postgres" or "mysql"; "" if there
+	// is none), state and last error.
+	Source() (kind, state, lastErr string)
 	// Sinks returns the configured sinks in a stable order. Offset, Lag and
 	// Generation are filled in by the admin service.
 	Sinks() []*pb.SinkStatus
@@ -142,7 +142,7 @@ func (a *Admin) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.StatusResp
 		resp.Subscriptions = append(resp.Subscriptions, ss)
 	}
 	if a.health != nil {
-		resp.SourceState, resp.SourceError = a.health.Source()
+		resp.SourceKind, resp.SourceState, resp.SourceError = a.health.Source()
 		resp.Sinks = a.health.Sinks()
 		resp.Retention = a.health.Retention()
 		resp.Backfills = a.meta.Backfills()

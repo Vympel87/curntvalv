@@ -95,6 +95,42 @@ func TestParseServerFlags(t *testing.T) {
 	}
 }
 
+func TestParseServerFlagsMySQL(t *testing.T) {
+	base := []string{"--id", "1", "--peers", "1=a:1", "--data-dir", "/d"}
+	noEnv := func(string) string { return "" }
+	cfg, err := parseServerFlags(append(base, "--mysql-url", "mysql://repl:pw@db:3306/shop",
+		"--mysql-tables", "shop.orders, crm.*", "--mysql-server-id", "77"), io.Discard, noEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.mysql.URL == "" || fmt.Sprint(cfg.mysql.Tables) != "[shop.orders crm.*]" || cfg.mysql.ServerID != 77 ||
+		cfg.pg.URL != "" || sourceKind(cfg) != "mysql" {
+		t.Fatalf("%+v", cfg.mysql)
+	}
+	env := func(k string) string {
+		if k == "CURNTVALV_MYSQL_URL" {
+			return "mysql://u@h/db"
+		}
+		return ""
+	}
+	if cfg, err := parseServerFlags(base, io.Discard, env); err != nil || cfg.mysql.URL != "mysql://u@h/db" {
+		t.Fatalf("from env: %+v, %v", cfg.mysql, err)
+	}
+	for _, extra := range [][]string{
+		{"--mysql-url", "mysql://u@h/db", "--pg-url", "postgres://h/db"},
+		{"--mysql-url", "mysql://u@h/db", "--backfill-initial"},
+		{"--mysql-url", "mysql://u@h/db", "--mysql-server-id", "0"},
+		{"--mysql-url", "mysql://u@h"}, // no database, no tables
+		{"--mysql-url", "postgres://h/db"},
+		{"--mysql-url", "mysql://u@h/db", "--mysql-tables", "a.[b"},
+		{"--mysql-tables", "shop.*"}, // without a URL
+	} {
+		if _, err := parseServerFlags(append(append([]string{}, base...), extra...), io.Discard, noEnv); !errors.Is(err, errUsage) {
+			t.Errorf("%v: got %v", extra, err)
+		}
+	}
+}
+
 func TestParseClientFlagsAfterArgs(t *testing.T) {
 	cf, pos, err := parseClientFlags("kv", []string{"get", "key", "--addr", "x:1,y:2", "--timeout", "1s"}, io.Discard)
 	if err != nil || fmt.Sprint(pos) != "[get key]" || fmt.Sprint(cf.addrs) != "[x:1 y:2]" || cf.timeout != time.Second {

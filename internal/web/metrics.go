@@ -122,7 +122,7 @@ func writeMetrics(st *pb.StatusResponse, c Counters, version string) []byte {
 
 	if st.GetSourceState() != "" {
 		for _, s := range componentStates {
-			m.gauge("curntvalv_source_state", "State of the Postgres source on this node (1 for the current one).",
+			m.gauge("curntvalv_source_state", "State of the source on this node (1 for the current one).",
 				boolf(st.GetSourceState() == s), label{"state", s})
 		}
 		m.counter("curntvalv_source_batches_total", "Log entries proposed by the source on this node.", float64(c.SourceBatches))

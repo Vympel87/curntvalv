@@ -6,6 +6,34 @@ All notable changes are listed here. The format follows
 break compatibility; from 1.0 on, the promise in README "Compatibility"
 (design D34) holds for every 1.x release.
 
+## [Unreleased]
+
+### Added
+
+- A MySQL source (design D35): `--mysql-url mysql://USER:PASSWORD@HOST/DB`
+  (env `CURNTVALV_MYSQL_URL`), `--mysql-tables` patterns and
+  `--mysql-server-id`. MySQL 8.0+ with `gtid_mode=ON` and
+  `binlog_row_metadata=FULL`; an account with `REPLICATION SLAVE` is
+  enough. The cluster stores the GTID set it has read, so leader changes
+  and MySQL failovers to a replica with the same GTIDs lose and repeat
+  nothing; purged or missing binlogs stop ingest with the reason. MySQL
+  types are written as their Postgres counterparts, so every sink works
+  unchanged. Backfill, `source reset` and MariaDB are not supported yet.
+- JSON form, webhook body and Go client: `gtid` on changes of a MySQL
+  source, `columns[].source_type` (the MySQL type) in schema events. gRPC:
+  `ChangeEvent.gtid`, `Column.source_type`, `TxBatch.gtid` and `gtid_set`,
+  `StatusResponse.source_kind`.
+- `make test-mysql` (MySQL 8.4 in Docker); CI runs the MySQL tests.
+
+### Changed
+
+- `curntvalv status` and the dashboard name the source (`SOURCE mysql`).
+
+### Upgrading from 1.0
+
+- Use `--mysql-url` only once every node runs this release: 1.0 nodes do
+  not know MySQL positions. State machine snapshots then use version 9.
+
 ## [1.0.0]
 
 The first stable release: no new features over 0.10, but the public

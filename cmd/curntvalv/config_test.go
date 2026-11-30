@@ -178,6 +178,27 @@ func TestConfigFileWarnsAboutReadablePassword(t *testing.T) {
 	}
 }
 
+func TestConfigFileMySQL(t *testing.T) {
+	cfg := strings.Replace(baseConfig, "pg-url = postgres://file@db/app", "mysql-url = mysql://repl:secret@db/shop\nmysql-tables = shop.orders", 1)
+	path := writeConfig(t, cfg)
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := parseServerFlags([]string{"--config", path}, io.Discard, envFrom(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.mysql.URL != "mysql://repl:secret@db/shop" || fmt.Sprint(c.mysql.Tables) != "[shop.orders]" ||
+		len(c.warnings) != 1 || !strings.Contains(c.warnings[0], "MySQL password") {
+		t.Fatalf("%+v %v", c.mysql, c.warnings)
+	}
+	// The environment beats the file.
+	c, err = parseServerFlags([]string{"--config", path}, io.Discard, envFrom(map[string]string{"CURNTVALV_MYSQL_URL": "mysql://env@db/shop"}))
+	if err != nil || c.mysql.URL != "mysql://env@db/shop" {
+		t.Fatalf("%+v %v", c.mysql, err)
+	}
+}
+
 func TestServerCheck(t *testing.T) {
 	path := writeConfig(t, baseConfig)
 	var stderr bytes.Buffer

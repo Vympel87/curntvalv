@@ -29,7 +29,8 @@ curntValv does three jobs in one process:
 ### Non-goals
 
 - Not a general-purpose message broker. Only curntValv itself writes to the log.
-- Postgres is the only source (for now).
+- One source per cluster: Postgres, or MySQL since 1.1 (D35). Other
+  databases may follow.
 - No stream processing (joins, windows). Only simple filter/transform later.
 - Not built for huge scale. Target: one Postgres, thousands of changes/second.
 
@@ -1262,6 +1263,97 @@ programs depend on. What breaks it waits for 2.0.
     0.2.0 had a bug that lost a transaction committed at the stored idle
     position (fixed in 0.2.1); upgrade them to 0.2.1 first. Later 1.x
     releases add each new release to the list and keep 0.10, the last 0.x.
+
+### D35. MySQL source
+
+A cluster reads Postgres or MySQL, never both (`--mysql-url` instead of
+`--pg-url`). The log, sinks and subscribers do not change: the MySQL source
+writes the same TxBatch entries, and its values look like Postgres values.
+
+- **Server setup.** MySQL 8.0 or later, with `gtid_mode = ON`,
+  `binlog_format = ROW`, `binlog_row_image = FULL`, `binlog_row_metadata =
+  FULL` (column names and the primary key are in the binlog, so no
+  information_schema queries race with DDL) and no partial JSON updates.
+  The account needs only `REPLICATION SLAVE` (tested on 8.4). The
+  source checks all of it at the start of every session (ErrConfig, not
+  retried). MariaDB (different GTIDs) and tagged GTIDs (MySQL 8.3) are
+  refused for now.
+- **Position.** MySQL has no slot: the server keeps binlogs for
+  `binlog_expire_logs_seconds`, whoever reads them. The position is
+  therefore kept by the cluster, as the set of GTIDs it has read
+  (`SourceState.GTIDSet`, in MySQL's canonical text form, held by
+  `internal/gtid`). A new leader asks the server for every transaction
+  not in the set (COM_BINLOG_DUMP_GTID), so nothing stored is sent twice
+  and nothing unread is skipped, also across a MySQL failover to a replica
+  that has the same GTIDs. Transactions without captured changes are added
+  to the set by a position-only batch (`gtid_set`, the whole set, which
+  must contain the stored one) at most every 10s, so the set stays a few
+  intervals long.
+- **Order and exactly-once storage.** `commit_lsn` and `end_lsn` of a MySQL
+  batch are a counter the leader gives each stored transaction (the stored
+  value + 1, + 2, ...), so the existing checks hold: a batch must continue
+  the stored position exactly (the next part of the partial transaction,
+  or a newer number whose GTID is not stored yet) or it is an anomaly. A
+  partly stored transaction keeps its number and GTID (`PartialGTID`):
+  MySQL resends it whole, the source skips the events already stored, and
+  numbering continues after it. Transactions with captured changes come
+  in binlog order, so another one arriving first means the rest of the
+  partial one is lost (ErrPartialLost). Event ids stay `<lsn>:<seq>`, with
+  the counter as LSN; the JSON form adds `gtid`.
+- **A new cluster** starts after the server's `gtid_executed` (possibly
+  empty, hence `gtid_set` is an optional field and `SourceState.MySQL`
+  marks the position). That start is stored and committed before reading,
+  so a later session never starts at a newer "now" and skips what an
+  earlier one read but did not store.
+- **Checks at session start** (fatal, need an operator): the stored set
+  must be within the server's `gtid_executed` (else the server is another
+  one, or a replica that is behind: ErrDiverged), and every transaction in
+  `gtid_purged` must be stored (else binlogs were removed before the
+  cluster read them: ErrBinlogLost). With retention measured in days this
+  only happens after a long outage; OPERATIONS.md says how to size it.
+- **Types (design choice).** Every sink, filter and the JSON form already
+  understand Postgres types, so the source maps MySQL types to their
+  Postgres counterparts and writes values in Postgres text format:
+  integers to int2/int4/int8 by range (unsigned ones one size up, `bigint
+  unsigned` to numeric(20,0)), decimal to numeric(p,s), float/double,
+  date, datetime to timestamp, timestamp to timestamptz (decoded in UTC,
+  written with `+00`), time to interval (MySQL times reach ±838 hours),
+  bit to varbit, json to jsonb, enum and set to text (set as `a,c`),
+  binary strings and blobs to bytea (`\x...`), other strings to text
+  (latin1 converted to UTF-8), geometry and vector to bytea. Zero dates
+  (`0000-00-00`, or a zero month or day) have no Postgres value and become
+  NULL. `Column.source_type` keeps the MySQL type (`int unsigned`,
+  `datetime(3)`), shown as `source_type` in JSON.
+- **Schemas.** From the TABLE_MAP event: namespace = database, replica
+  identity full (whole old rows), key = primary key, relation OID 0, so a
+  definition gets the same content id every time it is seen. A changed
+  table gets a new id, which gives schema change events (D31) for free.
+- **Statements.** DDL is its own transaction and stores nothing, except
+  `TRUNCATE`, which becomes a truncate event with the table's latest
+  schema (from this session, else the newest stored one; a table the log
+  has never seen has no readers and is skipped).
+- **Capture filter.** `--mysql-tables` patterns `db.table` with `*`; by
+  default every table of the URL's database. MySQL's own databases are
+  never captured.
+- **Several readers.** Unlike a Postgres slot, a binlog may have any
+  number of readers, so no fencing is needed: an old leader that still
+  reads can no longer commit (stale term) and stops within a poll.
+- **Not yet.** Backfill (D17) and `source reset` (D7) answer "not
+  supported by the MySQL source yet". Planned next: backfill with
+  watermarks in a table, then MariaDB.
+- **Rolling upgrades.** Nodes of 1.0 do not know the MySQL fields and
+  would apply MySQL batches as Postgres ones, so the MySQL source is used
+  only once every node runs 1.1 (snapshot version 9 holds the GTID set
+  and is written only when there is one). `internal/fsm/testdata/v1.1`
+  holds MySQL log entries and a version 9 snapshot written by 1.1, which
+  later releases must read (D34).
+- **Library.** The binlog protocol and row decoding come from
+  github.com/go-mysql-org/go-mysql (`replication`, `client`), with its
+  automatic reconnects off: sessions, retries and positions stay ours.
+- **Testing.** `make test-mysql` (MySQL 8.4 in Docker, `CURNTVALV_TEST_MYSQL_URL`):
+  every type, a split transaction, restarts in the middle of split
+  transactions, the position checks, and an end-to-end test that kills the
+  leader three times while 3000 numbered rows are written.
 
 ## 4. Data model
 
