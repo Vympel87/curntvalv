@@ -202,6 +202,9 @@ func (f *FSM) applyMySQLBatch(index uint64, tb *pb.TxBatch) {
 		return
 	}
 	f.storeEvents(index, tb)
+	if ch := tb.GetBackfill(); ch != nil && tb.GetFinal() {
+		f.applyBackfillChunk(index, ch, len(tb.GetEvents()))
+	}
 	if tb.GetFinal() {
 		f.gtids.Add(g)
 		s.MySQL, s.GTIDSet = true, f.gtids.String()

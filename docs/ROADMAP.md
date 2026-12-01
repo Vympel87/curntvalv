@@ -94,7 +94,7 @@ Done: M0–M7 (v0.1.0), v0.2.0 to v0.10.0, v1.0.0.
   MySQL failover, types mapped to their Postgres counterparts (design
   D35) (done)
 - Backfill for MySQL: chunks between watermarks written to a table, as
-  for Postgres (D17)
+  for Postgres (D36) (done)
 - `source reset` for MySQL (accept a gap after purged binlogs)
 
 ## After 1.1

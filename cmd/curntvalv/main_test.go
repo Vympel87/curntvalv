@@ -99,11 +99,13 @@ func TestParseServerFlagsMySQL(t *testing.T) {
 	base := []string{"--id", "1", "--peers", "1=a:1", "--data-dir", "/d"}
 	noEnv := func(string) string { return "" }
 	cfg, err := parseServerFlags(append(base, "--mysql-url", "mysql://repl:pw@db:3306/shop",
-		"--mysql-tables", "shop.orders, crm.*", "--mysql-server-id", "77"), io.Discard, noEnv)
+		"--mysql-tables", "shop.orders, crm.*", "--mysql-server-id", "77", "--backfill-initial",
+		"--mysql-watermark-table", "ops.wm"), io.Discard, noEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.mysql.URL == "" || fmt.Sprint(cfg.mysql.Tables) != "[shop.orders crm.*]" || cfg.mysql.ServerID != 77 ||
+		!cfg.mysql.BackfillInitial || cfg.mysql.WatermarkTable != "ops.wm" ||
 		cfg.pg.URL != "" || sourceKind(cfg) != "mysql" {
 		t.Fatalf("%+v", cfg.mysql)
 	}
@@ -118,7 +120,8 @@ func TestParseServerFlagsMySQL(t *testing.T) {
 	}
 	for _, extra := range [][]string{
 		{"--mysql-url", "mysql://u@h/db", "--pg-url", "postgres://h/db"},
-		{"--mysql-url", "mysql://u@h/db", "--backfill-initial"},
+		{"--mysql-url", "mysql://u@h/db", "--mysql-watermark-table", "nodot"},
+		{"--mysql-watermark-table", "db.wm"}, // without a URL
 		{"--mysql-url", "mysql://u@h/db", "--mysql-server-id", "0"},
 		{"--mysql-url", "mysql://u@h"}, // no database, no tables
 		{"--mysql-url", "postgres://h/db"},

@@ -10,13 +10,13 @@ import (
 )
 
 // backfillRe matches the backfill line of `curntvalv status`.
-var backfillRe = regexp.MustCompile(`(?m)^public\.(\S+)\s+(\S+)\s+(\d+)\s`)
+var backfillRe = regexp.MustCompile(`(?m)^(\S+\.\S+)\s+(\S+)\s+(\d+)\s`)
 
 // backfillStatus returns the state and row count of the table's backfill.
 func (c *e2eCluster) backfillStatus(table string) (string, int) {
 	out, _ := c.cli("status")
 	for _, m := range backfillRe.FindAllStringSubmatch(out, -1) {
-		if m[1] == table {
+		if m[1] == table || m[1] == "public."+table {
 			n, _ := strconv.Atoi(m[3])
 			return m[2], n
 		}

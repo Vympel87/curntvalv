@@ -1,9 +1,12 @@
 package mysql
 
 import (
+	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -52,6 +55,9 @@ type column struct {
 	enum     []string // ENUM values, 1-based in the binlog
 	set      []string // SET members, bit i = set[i]
 	bits     int      // BIT width
+	// padTo is the length of a BINARY(n) column: the binlog leaves out the
+	// trailing zero bytes MySQL pads its values with.
+	padTo int
 }
 
 // table is a captured table as the binlog describes it.
@@ -98,6 +104,9 @@ func newTable(tm *replication.TableMapEvent) (*table, error) {
 		if c.realType == gm.MYSQL_TYPE_BIT {
 			c.bits = int(c.meta>>8)*8 + int(c.meta&0xff)
 		}
+		if c.realType == gm.MYSQL_TYPE_STRING && c.binary {
+			c.padTo = stringLength(c.meta)
+		}
 		oid, mod, typ := c.pgType()
 		t.schema.Columns = append(t.schema.Columns, &pb.Column{
 			Name: names[i], TypeOid: oid, TypeModifier: mod, Key: key[i], SourceType: typ,
@@ -106,6 +115,19 @@ func newTable(tm *replication.TableMapEvent) (*table, error) {
 	}
 	t.schema.Id = fsm.SchemaID(t.schema)
 	return t, nil
+}
+
+// stringLength is the length in bytes of a CHAR or BINARY column from its
+// TABLE_MAP metadata (as MySQL's log_event.cc decodes it).
+func stringLength(meta uint16) int {
+	if meta < 256 {
+		return int(meta)
+	}
+	b0, b1 := uint16(meta>>8), uint16(meta&0xff)
+	if b0&0x30 != 0x30 {
+		return int(b1 | ((b0&0x30)^0x30)<<4)
+	}
+	return int(b1)
 }
 
 // fsp is the fractional seconds precision of a temporal type's metadata.
@@ -261,7 +283,13 @@ func (c column) value(v any) (*pb.Value, error) {
 			if len(j) == 0 {
 				return text("null"), nil
 			}
-			return text(string(j)), nil
+			// Without insignificant spaces, so the binlog's and a SELECT's
+			// forms are the same; keys stay in MySQL's order.
+			var b bytes.Buffer
+			if err := json.Compact(&b, j); err != nil {
+				return nil, fmt.Errorf("%w: JSON value: %v", ErrProtocol, err)
+			}
+			return text(b.String()), nil
 		case *replication.JsonDiff:
 			return nil, fmt.Errorf("%w: partial JSON update in the binlog (SET GLOBAL binlog_row_value_options = '')", ErrConfig)
 		}
@@ -301,6 +329,9 @@ func (c column) value(v any) (*pb.Value, error) {
 // or text.
 func (c column) bytes(b []byte) *pb.Value {
 	if oid, _, _ := c.pgType(); oid == oidBytea {
+		if len(b) < c.padTo {
+			b = append(slices.Clone(b), make([]byte, c.padTo-len(b))...)
+		}
 		return text(`\x` + hex.EncodeToString(b))
 	}
 	if c.latin1 && !utf8.Valid(b) {

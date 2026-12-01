@@ -32,6 +32,7 @@ type State interface {
 	Source() fsm.SourceState
 	HasSchema(id uint64) bool
 	TableSchema(namespace, name string) (*pb.Schema, bool)
+	Backfills() []*pb.Backfill
 }
 
 // DefaultServerID is the replica server_id the source uses unless told
@@ -53,7 +54,14 @@ type Config struct {
 	// are stored as a position. Default 10s.
 	StatusInterval time.Duration
 	Limits         Limits
-	Logger         *slog.Logger
+	// WatermarkTable is the "db.table" backfills write their watermarks to
+	// (design D36), created if missing; default DefaultWatermarkTable in
+	// the URL's database.
+	WatermarkTable string
+	// BackfillInitial starts a backfill of every captured table with a
+	// primary key when the cluster starts from nothing.
+	BackfillInitial bool
+	Logger          *slog.Logger
 }
 
 var (
@@ -72,12 +80,13 @@ var (
 
 // Source runs the MySQL ingest on whichever node is the Raft leader.
 type Source struct {
-	cfg     Config
-	conn    conn
-	capture *Filter
-	node    Node
-	state   State
-	log     *slog.Logger
+	cfg       Config
+	conn      conn
+	capture   *Filter
+	watermark string // "db.table", "" without a database to put it in
+	node      Node
+	state     State
+	log       *slog.Logger
 
 	mu         sync.Mutex
 	health     string // standby, running, retrying, failed
@@ -119,7 +128,14 @@ func New(cfg Config, node Node, state State) (*Source, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
-	return &Source{cfg: cfg, conn: c, capture: capture, node: node, state: state,
+	wm := cfg.WatermarkTable
+	if wm == "" && c.db != "" {
+		wm = c.db + "." + DefaultWatermarkTable
+	}
+	if wm != "" && !strings.Contains(wm, ".") {
+		return nil, fmt.Errorf("%w: watermark table %q: give it as DB.TABLE", ErrConfig, wm)
+	}
+	return &Source{cfg: cfg, conn: c, capture: capture, watermark: wm, node: node, state: state,
 		log: cfg.Logger.With("component", "mysql-source"), health: "standby"}, nil
 }
 
@@ -386,6 +402,7 @@ func (s *Source) session(ctx context.Context, term uint64) error {
 	if err != nil {
 		return err
 	}
+	dec.wm = s.watermark
 	st := &stream{src: s, term: term}
 	defer st.drain(ctx)
 	if !pos.MySQL {
@@ -399,7 +416,16 @@ func (s *Source) session(ctx context.Context, term uint64) error {
 			return err
 		}
 		s.log.Info("new cluster: capturing changes after the server's current position", "gtid_executed", srv.executed)
+		if err := s.queueInitial(ctx, c, term); err != nil {
+			return err
+		}
 	}
+	// Backfills run beside the stream for as long as it lasts.
+	dec.bf = &window{}
+	bctx, cancel := context.WithCancel(ctx)
+	bdone := make(chan struct{})
+	go func() { defer close(bdone); s.runBackfills(bctx, dec.bf, term) }()
+	defer func() { cancel(); <-bdone }()
 	start, err := gm.ParseMysqlGTIDSet(dec.seen.String())
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrProtocol, err)
@@ -413,9 +439,11 @@ func (s *Source) session(ctx context.Context, term uint64) error {
 		Password:                s.conn.password,
 		TLSConfig:               s.conn.tls,
 		TimestampStringLocation: time.UTC,
-		HeartbeatPeriod:         time.Second,
-		ReadTimeout:             30 * time.Second,
-		DisableRetrySync:        true,
+		// JSON as MySQL prints it, as a backfill reads it.
+		RenderJSONAsMySQLText: true,
+		HeartbeatPeriod:       time.Second,
+		ReadTimeout:           30 * time.Second,
+		DisableRetrySync:      true,
 		// The library logs every connect and rotation at info; keep its
 		// warnings and errors only.
 		Logger: slog.New(warnOnly{s.log.With("component", "mysql-binlog").Handler()}),
@@ -545,16 +573,6 @@ func (st *stream) run(ctx context.Context, streamer *replication.BinlogStreamer,
 // cause fixed (design D35).
 func (s *Source) Reset(context.Context) (uint64, *pb.SourceReset, error) {
 	return 0, nil, fmt.Errorf("%w: source reset", ErrUnsupported)
-}
-
-// StartBackfill is not available for MySQL yet.
-func (s *Source) StartBackfill(context.Context, []string) (uint64, []string, error) {
-	return 0, nil, fmt.Errorf("%w: backfill", ErrUnsupported)
-}
-
-// CancelBackfill is not available for MySQL yet.
-func (s *Source) CancelBackfill(context.Context, []string) (uint64, []string, error) {
-	return 0, nil, fmt.Errorf("%w: backfill", ErrUnsupported)
 }
 
 // warnOnly passes on records of level warn and above.

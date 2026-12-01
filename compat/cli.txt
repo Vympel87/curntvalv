@@ -71,6 +71,7 @@ flag server --log-level string
 flag server --mysql-server-id uint
 flag server --mysql-tables string
 flag server --mysql-url string
+flag server --mysql-watermark-table string
 flag server --peers string
 flag server --pg-publication string
 flag server --pg-slot string

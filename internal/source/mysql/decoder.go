@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/go-mysql-org/go-mysql/replication"
@@ -67,6 +68,12 @@ type decoder struct {
 	limits  Limits
 	capture *Filter
 	lookup  Lookup
+	// bf is the backfill window (design D36); nil without backfills. wm is
+	// the watermark table ("db.table") and wmTables its binlog table ids,
+	// with the index of the mark column.
+	bf       *window
+	wm       string
+	wmTables map[uint64]int
 
 	tables map[uint64]*table // by binlog table id, captured tables only
 	byName map[string]*table // latest definition per "db.table"
@@ -101,7 +108,7 @@ func newDecoder(reg Registry, limits Limits, capture *Filter, lookup Lookup, pos
 	}
 	return &decoder{
 		reg: reg, limits: limits.withDefaults(), capture: capture, lookup: lookup,
-		tables: map[uint64]*table{}, byName: map[string]*table{}, sent: map[uint64]bool{},
+		tables: map[uint64]*table{}, byName: map[string]*table{}, sent: map[uint64]bool{}, wmTables: map[uint64]int{},
 		// A partly stored transaction has a number past the last complete one.
 		next: max(pos.CommitLSN, pos.PartialLSN) + 1, seen: stored,
 		partialLSN: pos.PartialLSN, partialNextSeq: pos.PartialNextSeq, partialGTID: pos.PartialGTID,
@@ -175,6 +182,12 @@ func formatUUID(b []byte) string {
 }
 
 func (d *decoder) tableMap(e *replication.TableMapEvent) error {
+	if d.wm != "" && string(e.Schema)+"."+string(e.Table) == d.wm {
+		delete(d.tables, e.TableID)
+		d.wmTables[e.TableID] = slices.Index(e.ColumnNameString(), "mark")
+		return nil
+	}
+	delete(d.wmTables, e.TableID)
 	if !d.capture.Match(string(e.Schema), string(e.Table)) {
 		delete(d.tables, e.TableID)
 		return nil
@@ -195,10 +208,14 @@ func (d *decoder) rows(et replication.EventType, e *replication.RowsEvent) ([]*p
 	if !d.inTx {
 		return nil, fmt.Errorf("%w: rows outside a transaction", ErrProtocol)
 	}
+	if col, ok := d.wmTables[e.TableID]; ok {
+		return nil, d.watermarkRows(et, e, col)
+	}
 	t := d.tables[e.TableID]
 	if t == nil {
 		return nil, nil // not captured
 	}
+	name := t.schema.GetNamespace() + "." + t.schema.GetName()
 	var out []*pb.TxBatch
 	add := func(op pb.Op, before, after []any) error {
 		ev := &pb.Event{SchemaId: t.schema.GetId(), Op: op}
@@ -212,6 +229,9 @@ func (d *decoder) rows(et replication.EventType, e *replication.RowsEvent) ([]*p
 			if ev.After, err = t.row(after); err != nil {
 				return err
 			}
+		}
+		if d.bf != nil {
+			d.bf.observe(name, t.schema, ev.Before, ev.After)
 		}
 		b, err := d.event(t.schema, ev)
 		if b != nil {
@@ -318,8 +338,16 @@ func (d *decoder) query(e *replication.QueryEvent) ([]*pb.TxBatch, error) {
 		return nil, nil
 	}
 	// A DDL statement is a transaction of its own.
-	if m := truncateRe.FindStringSubmatch(q); m != nil {
+	m := truncateRe.FindStringSubmatch(q)
+	if m == nil && d.bf != nil {
+		// Which table a statement changes is not known without parsing it.
+		d.bf.fail("DDL while the chunk was read")
+	}
+	if m != nil {
 		db, name := splitName(m[1], string(e.Schema))
+		if d.bf != nil {
+			d.bf.observe(db+"."+name, nil)
+		}
 		if d.capture.Match(db, name) {
 			var s *pb.Schema
 			if t := d.byName[db+"."+name]; t != nil {
@@ -378,7 +406,7 @@ func (d *decoder) commit() ([]*pb.TxBatch, error) {
 		return nil, fmt.Errorf("%w: transaction %s has %d changes, but %d are stored", ErrPartialLost, d.g, d.seq, d.skipUntil)
 	}
 	d.seen.Add(d.g)
-	if !d.emitted && len(b.Events) == 0 && !d.resuming {
+	if !d.emitted && len(b.Events) == 0 && !d.resuming && b.Backfill == nil {
 		// Nothing captured: stored later with a position batch.
 		d.dirty = true
 		return nil, nil
@@ -393,6 +421,71 @@ func (d *decoder) commit() ([]*pb.TxBatch, error) {
 		d.resuming = false
 	}
 	return []*pb.TxBatch{b}, nil
+}
+
+// watermarkRows handles a write to the watermark table: the new mark.
+func (d *decoder) watermarkRows(et replication.EventType, e *replication.RowsEvent, col int) error {
+	if !d.inTx {
+		return fmt.Errorf("%w: rows outside a transaction", ErrProtocol)
+	}
+	var marks [][]any
+	switch et {
+	case replication.WRITE_ROWS_EVENTv0, replication.WRITE_ROWS_EVENTv1, replication.WRITE_ROWS_EVENTv2:
+		marks = e.Rows
+	case replication.UPDATE_ROWS_EVENTv0, replication.UPDATE_ROWS_EVENTv1, replication.UPDATE_ROWS_EVENTv2:
+		for i := 1; i < len(e.Rows); i += 2 {
+			marks = append(marks, e.Rows[i])
+		}
+	}
+	for _, row := range marks {
+		if col < 0 || col >= len(row) {
+			continue
+		}
+		var mark string
+		switch v := row[col].(type) {
+		case string:
+			mark = v
+		case []byte:
+			mark = string(v)
+		}
+		if err := d.watermark(mark); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// watermark handles a backfill watermark. At a chunk's high watermark its
+// rows become the events of this transaction, which holds nothing else: it
+// is the reader's own write. The reader keeps a chunk within the batch
+// limits, so it is never split.
+func (d *decoder) watermark(mark string) error {
+	if d.bf == nil {
+		return nil
+	}
+	c := d.bf.watermark(mark)
+	if c == nil {
+		return nil
+	}
+	if d.skip || d.resuming || d.emitted || len(d.batch.Events) > 0 || d.partialGTID != "" {
+		c.outcome <- "high watermark in a transaction with other changes"
+		return nil
+	}
+	if t := d.byName[c.table]; t != nil && t.schema.GetId() != c.schema.GetId() {
+		c.outcome <- "the table's definition changed"
+		return nil
+	}
+	evs := c.events()
+	if s := c.schema; len(evs) > 0 && !d.sent[s.GetId()] && !d.reg.HasSchema(s.GetId()) {
+		d.batch.Schemas = append(d.batch.Schemas, s)
+		d.sent[s.GetId()] = true
+	}
+	d.batch.FirstSeq = d.seq
+	d.batch.Events = evs
+	d.seq += uint32(len(evs))
+	d.batch.Backfill = &pb.BackfillChunk{Table: c.table, Id: c.id, AfterKey: c.afterKey, LastKey: c.lastKey, Done: c.done}
+	c.outcome <- ""
+	return nil
 }
 
 // takePosition returns a batch that stores the transactions read without

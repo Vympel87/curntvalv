@@ -61,7 +61,7 @@ curntValv aims for the first set of features with the operating cost of the seco
 
 | Area | |
 |---|---|
-| Capture | Postgres 14+ logical replication or MySQL 8.0+ binlog (GTIDs); each change stored once, also across leader changes; failover checks; backfill of existing rows (Postgres); schema change events |
+| Capture | Postgres 14+ logical replication or MySQL 8.0+ binlog (GTIDs); each change stored once, also across leader changes; failover checks; backfill of existing rows; schema change events |
 | Log | Replicated with Raft (3 or 5 nodes); snapshots; retention by age and size; replay from any retained position; nodes added and removed at runtime |
 | Sinks | ClickHouse (changelog or typed mirror tables), webhooks, Kafka (transactions, tombstones), NATS JetStream, Redis Streams, Meilisearch, S3 archive |
 | Per sink | Table, operation and row filters; column selection, masks, keyed hashes, renames; whole transactions; batching and rate limits; poison change handling |
@@ -421,9 +421,10 @@ A sink added later starts with the oldest retained entry (or with
 
 ## Backfill
 
-Logical replication only carries changes made after the slot existed. To
-copy the rows a table already has (Postgres 14 or later, a table with a
-primary key, in the publication):
+Logical replication only carries changes made after the slot existed (and
+the binlog only those after a MySQL cluster started). To copy the rows a
+table already has (Postgres 14 or later, a table with a primary key, in
+the publication; MySQL: see [MySQL](#mysql)):
 
 ```bash
 curntvalv backfill start orders sales.customers
@@ -544,9 +545,24 @@ MySQL has no replication slot: it keeps binlogs for
 cluster stores which GTIDs it has read, so a new leader, or a MySQL replica
 promoted with the same GTIDs, continues exactly where the last one
 stopped. If the server purged binlogs the cluster had not read, or lacks
-transactions it stored, ingest stops and `status` says why. Backfill and
-`source reset` are not available for MySQL yet; MariaDB is not supported
+transactions it stored, ingest stops and `status` says why.
+`source reset` is not available for MySQL yet; MariaDB is not supported
 yet.
+
+Backfill works as below (design D36). It writes watermarks to a table,
+`curntvalv_watermark` in the URL's database unless
+`--mysql-watermark-table DB.TABLE` says otherwise, and needs:
+
+```sql
+GRANT SELECT ON shop.* TO 'curntvalv'@'%';
+-- create the table yourself, or also grant CREATE and curntValv does
+CREATE TABLE shop.curntvalv_watermark (id tinyint unsigned PRIMARY KEY, mark varchar(64) NOT NULL);
+GRANT INSERT, UPDATE ON shop.curntvalv_watermark TO 'curntvalv'@'%';
+```
+
+```bash
+curntvalv backfill start orders crm.customers   # db.table, or a table of the URL's database
+```
 
 ## Dashboard and metrics
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,8 +80,12 @@ func (e *myEnv) exec(sql string, args ...any) {
 }
 
 func (e *myEnv) config(limits Limits) Config {
-	return Config{URL: e.url, Tables: []string{e.db + ".*"}, StatusInterval: 200 * time.Millisecond, Limits: limits,
+	cfg := Config{URL: e.url, Tables: []string{e.db + ".*"}, StatusInterval: 200 * time.Millisecond, Limits: limits,
 		ServerID: uint32(DefaultServerID + nameSeq.Add(1))}
+	if os.Getenv("CURNTVALV_TEST_LOG") != "" {
+		cfg.Logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	return cfg
 }
 
 // testNode is a single-node Raft cluster on disk with the metadata FSM.

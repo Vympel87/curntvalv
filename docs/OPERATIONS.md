@@ -232,8 +232,8 @@ cluster had stored but its sinks had not delivered yet are gone, since
 Postgres no longer has them. Rebuild targets that hold state (mirrors,
 search indexes) with `curntvalv backfill start` (with `sink reset` if
 needed), and tell consumers of event streams that a gap is possible.
-With MySQL a new cluster starts after the server's current GTIDs; MySQL
-backfill does not exist yet, so rebuild such targets from a dump.
+With MySQL a new cluster starts after the server's current GTIDs; backfill
+works the same way there.
 
 **Losing the slot** (invalidated by `max_slot_wal_keep_size`, dropped by
 someone): ingest stops with "slot lost". `curntvalv source reset

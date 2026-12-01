@@ -285,6 +285,7 @@ func parseServerFlags(args []string, stderr io.Writer, getenv func(string) strin
 	pgPub := fs.String("pg-publication", "curntvalv", "Postgres publication to read (must exist)")
 	mysqlURL := fs.String("mysql-url", getenv("CURNTVALV_MYSQL_URL"), "MySQL URL to capture changes from instead, mysql://USER:PASSWORD@HOST:PORT/DATABASE[?tls=true|skip-verify]\n(env CURNTVALV_MYSQL_URL; needs gtid_mode=ON, binlog_row_metadata=FULL; design D35)")
 	mysqlTables := fs.String("mysql-tables", "", "tables the MySQL source captures, DB.TABLE patterns with *, comma-separated (default: every table of the URL's database)")
+	mysqlWatermark := fs.String("mysql-watermark-table", "", "DB.TABLE MySQL backfills write their watermarks to, created if missing (default: curntvalv_watermark in the URL's database)")
 	mysqlServerID := fs.Uint("mysql-server-id", mysqlsource.DefaultServerID, "replica server_id the MySQL source reads the binlog with; unlike any real replica's")
 	backfillInitial := fs.Bool("backfill-initial", false, "when the cluster starts from nothing, also copy the existing rows of every published table with a primary key into the log")
 	tlsCert := fs.String("tls-cert", "", "this node's TLS certificate (PEM); with --tls-key and --tls-ca enables TLS, mutual between nodes")
@@ -343,13 +344,14 @@ func parseServerFlags(args []string, stderr io.Writer, getenv func(string) strin
 			SnapshotEntries: *snapEvery,
 			PreVote:         *preVote,
 		},
-		peers:      peers,
-		dataDir:    *dataDir,
-		listen:     *listen,
-		noSync:     *noSync,
-		logLevel:   level,
-		pg:         pgsource.Config{URL: *pgURL, Slot: *pgSlot, Publication: *pgPub, BackfillInitial: *backfillInitial},
-		mysql:      mysqlsource.Config{URL: *mysqlURL, ServerID: uint32(*mysqlServerID)},
+		peers:    peers,
+		dataDir:  *dataDir,
+		listen:   *listen,
+		noSync:   *noSync,
+		logLevel: level,
+		pg:       pgsource.Config{URL: *pgURL, Slot: *pgSlot, Publication: *pgPub, BackfillInitial: *backfillInitial},
+		mysql: mysqlsource.Config{URL: *mysqlURL, ServerID: uint32(*mysqlServerID), WatermarkTable: *mysqlWatermark,
+			BackfillInitial: *backfillInitial},
 		httpListen: *httpListen,
 		tlsCert:    *tlsCert,
 		tlsKey:     *tlsKey,
@@ -362,8 +364,6 @@ func parseServerFlags(args []string, stderr io.Writer, getenv func(string) strin
 		switch {
 		case *pgURL != "":
 			return serverConfig{}, usageErr("--pg-url and --mysql-url: a cluster reads one source")
-		case *backfillInitial:
-			return serverConfig{}, usageErr("--backfill-initial is not available with --mysql-url yet")
 		case *mysqlServerID == 0 || *mysqlServerID > 1<<32-1:
 			return serverConfig{}, usageErr("--mysql-server-id must be between 1 and 4294967295")
 		}
@@ -375,8 +375,8 @@ func parseServerFlags(args []string, stderr io.Writer, getenv func(string) strin
 		if _, err := mysqlsource.New(cfg.mysql, nil, nil); err != nil {
 			return serverConfig{}, usageErr("--mysql-url: %v", err)
 		}
-	} else if *mysqlTables != "" {
-		return serverConfig{}, usageErr("--mysql-tables needs --mysql-url")
+	} else if *mysqlTables != "" || *mysqlWatermark != "" {
+		return serverConfig{}, usageErr("--mysql-tables and --mysql-watermark-table need --mysql-url")
 	}
 	if n := countSet(*tlsCert, *tlsKey, *tlsCA); n != 0 && n != 3 {
 		return serverConfig{}, usageErr("--tls-cert, --tls-key and --tls-ca go together")

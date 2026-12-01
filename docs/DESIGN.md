@@ -1318,8 +1318,10 @@ writes the same TxBatch entries, and its values look like Postgres values.
   unsigned` to numeric(20,0)), decimal to numeric(p,s), float/double,
   date, datetime to timestamp, timestamp to timestamptz (decoded in UTC,
   written with `+00`), time to interval (MySQL times reach ±838 hours),
-  bit to varbit, json to jsonb, enum and set to text (set as `a,c`),
-  binary strings and blobs to bytea (`\x...`), other strings to text
+  bit to varbit, json to jsonb (in MySQL's key order, without spaces:
+  the binlog is decoded with MySQL's text rendering and compacted), enum and set to text (set as `a,c`),
+  binary strings and blobs to bytea (`\x...`; `binary(n)` padded with the
+  zero bytes the binlog leaves out), other strings to text
   (latin1 converted to UTF-8), geometry and vector to bytea. Zero dates
   (`0000-00-00`, or a zero month or day) have no Postgres value and become
   NULL. `Column.source_type` keeps the MySQL type (`int unsigned`,
@@ -1338,9 +1340,8 @@ writes the same TxBatch entries, and its values look like Postgres values.
 - **Several readers.** Unlike a Postgres slot, a binlog may have any
   number of readers, so no fencing is needed: an old leader that still
   reads can no longer commit (stale term) and stops within a poll.
-- **Not yet.** Backfill (D17) and `source reset` (D7) answer "not
-  supported by the MySQL source yet". Planned next: backfill with
-  watermarks in a table, then MariaDB.
+- **Not yet.** `source reset` (D7) answers "not supported by the MySQL
+  source yet"; MariaDB is refused. Backfill is D36.
 - **Rolling upgrades.** Nodes of 1.0 do not know the MySQL fields and
   would apply MySQL batches as Postgres ones, so the MySQL source is used
   only once every node runs 1.1 (snapshot version 9 holds the GTID set
@@ -1354,6 +1355,66 @@ writes the same TxBatch entries, and its values look like Postgres values.
   every type, a split transaction, restarts in the middle of split
   transactions, the position checks, and an end-to-end test that kills the
   leader three times while 3000 numbered rows are written.
+
+### D36. MySQL backfill
+
+The same method as D17 (DBLog: chunks in primary key order between
+watermarks, rows changed in the window dropped), with the parts Postgres
+gives for free built differently.
+
+- **Watermarks in a table.** MySQL has no logical decoding messages. The
+  reader writes the single row of a watermark table (`--mysql-watermark-table`,
+  default `curntvalv_watermark` in the URL's database, created if missing:
+  `id tinyint PRIMARY KEY, mark varchar(64)`) with `INSERT ... ON DUPLICATE
+  KEY UPDATE mark = 'low NONCE'`, each its own transaction, so it appears in
+  the binlog in commit order with everything else. The decoder recognises
+  the table by name in TABLE_MAP events; it is never captured, and its
+  transactions only move the GTID position.
+- **The snapshot shows everything before the low watermark.** The chunk is
+  read with `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY`
+  (REPEATABLE READ) after the low watermark's commit returned. With
+  `binlog_order_commits = ON` (the default, checked) InnoDB commits
+  transactions in binlog order, and the low watermark's own commit
+  finished last, so every transaction before it in the binlog is visible:
+  the Postgres race of D17 (committed in the WAL, not yet visible) cannot
+  happen. A transaction visible to the snapshot but after the low
+  watermark in the binlog is inside the window, and its keys are dropped.
+- **Same schema and values as the stream.** The schema is built from
+  information_schema (data type, unsigned, precision and scale, fractional
+  seconds, character set, enum and set values, the PRIMARY index) into the
+  same column descriptions a TABLE_MAP event gives, so the schema id is
+  the stream's. Values from the text protocol are turned into the Go
+  values the binlog decoder produces (a float column's value to float32, a
+  bit field's bytes to a number; enum and set as their text) and go
+  through the same conversion (D35). The session uses `time_zone = '+00:00'`
+  and utf8mb4. A test compares a backfilled row with the same row from the
+  stream for every type.
+- **Window.** The decoder records the primary keys of the table's changes
+  between the watermarks (from the converted rows, encoded the same way as
+  the chunk's). TRUNCATE of the table, and any other DDL (which table it
+  touches is not parsed), give the chunk up; so does a changed table
+  definition at the high watermark. At the high watermark the chunk's
+  remaining rows become the events of that transaction (the reader's own
+  write, holding nothing else), with the progress in `BackfillChunk`: the
+  state machine applies it exactly as for Postgres. Keys in `last_key` are
+  MySQL text; the next chunk's condition is `(k1, k2) > (...)`, with
+  numbers as numbers, binary keys as `X'..'` and other strings as
+  `CONVERT(X'..' USING utf8mb4)`, so no escaping depends on `sql_mode`.
+- **Keys.** A base table with a PRIMARY KEY. Key columns of type enum, set,
+  float, double, bit, json, geometry or vector are refused: they compare
+  or sort differently from their text.
+- **Privileges.** `SELECT` on the tables and `INSERT, UPDATE` on the
+  watermark table (`CREATE` once, unless it exists).
+- **Interface.** As D17: `curntvalv backfill start|cancel`, names as
+  `db.table` or a table of the URL's database, and `--backfill-initial`
+  queues every captured base table with a primary key when a new cluster
+  stores its start position.
+- **Testing.** With MySQL: chunking, resume after a restart, start and
+  cancel with validation, the initial backfill, equality with stream rows
+  for every type, and three concurrent writers changing rows just ahead of
+  the backfill, whose replay must equal the table (it fails when the
+  window logic is disabled). End to end, the leader is killed halfway
+  through 40,000 rows: every row is backfilled exactly once.
 
 ## 4. Data model
 

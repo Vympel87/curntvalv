@@ -412,3 +412,71 @@ func TestSplitName(t *testing.T) {
 		}
 	}
 }
+
+func wmMap(id uint64) *replication.TableMapEvent {
+	return &replication.TableMapEvent{TableID: id, Schema: []byte("shop"), Table: []byte("curntvalv_watermark"), ColumnCount: 2,
+		ColumnType: []byte{gm.MYSQL_TYPE_TINY, gm.MYSQL_TYPE_VARCHAR}, ColumnMeta: []uint16{0, 256},
+		ColumnName: [][]byte{[]byte("id"), []byte("mark")}, PrimaryKey: []uint64{0}}
+}
+
+func mark(et replication.EventType, m string) *replication.BinlogEvent {
+	if et == replication.UPDATE_ROWS_EVENTv2 {
+		return rowsEv(et, 9, []any{uint8(1), "old"}, []any{uint8(1), m})
+	}
+	return rowsEv(et, 9, []any{uint8(1), m})
+}
+
+func TestDecoderWatermarks(t *testing.T) {
+	d := newTestDecoder(t, Limits{}, fsm.SourceState{})
+	d.wm, d.bf = "shop.curntvalv_watermark", &window{}
+	feed(t, d, tableMap(ordersMap(7, "shop")))
+	sc := d.tables[7].schema
+	k := func(id string) string {
+		k, _ := rowKey(sc, &pb.Row{Values: []*pb.Value{text(id), text("x")}})
+		return k
+	}
+	c := &chunk{nonce: "n1", table: "shop.orders", id: 3}
+	d.bf.begin(c)
+	bs := feed(t, d,
+		gtidEv(uuidA, 11), query("BEGIN"), tableMap(wmMap(9)), mark(replication.WRITE_ROWS_EVENTv2, "low n1"), xid(),
+		gtidEv(uuidA, 12), query("BEGIN"), rowsEv(replication.UPDATE_ROWS_EVENTv2, 7, []any{int32(2), "a"}, []any{int32(2), "b"}), xid())
+	d.bf.fill(c, sc, []*pb.Row{{Values: []*pb.Value{text("1"), text("x")}}, {Values: []*pb.Value{text("2"), text("x")}}},
+		[]string{k("1"), k("2")}, [][]byte{[]byte("2")}, true)
+	bs = append(bs, feed(t, d, gtidEv(uuidA, 13), query("BEGIN"), mark(replication.UPDATE_ROWS_EVENTv2, "high n1"), xid())...)
+	if <-c.outcome != "" {
+		t.Fatal("chunk given up")
+	}
+	// The update of row 2, then the chunk without row 2, at the high
+	// watermark's transaction; the watermark table itself is not captured.
+	if len(bs) != 2 || bs[0].GetGtid() != uuidA+":12" {
+		t.Fatalf("%v", bs)
+	}
+	b := bs[1]
+	if b.GetGtid() != uuidA+":13" || len(b.GetEvents()) != 1 || b.GetEvents()[0].GetOp() != pb.Op_OP_BACKFILL ||
+		string(b.GetEvents()[0].GetAfter().GetValues()[0].GetData()) != "1" || !b.GetFinal() ||
+		b.GetBackfill().GetId() != 3 || !b.GetBackfill().GetDone() || string(b.GetBackfill().GetLastKey()[0]) != "2" {
+		t.Fatalf("chunk batch %v", b)
+	}
+
+	// Every row changed: the batch still stores the progress.
+	c = &chunk{nonce: "n2", table: "shop.orders", id: 3}
+	d.bf.begin(c)
+	feed(t, d, gtidEv(uuidA, 14), query("BEGIN"), mark(replication.UPDATE_ROWS_EVENTv2, "low n2"), xid(),
+		gtidEv(uuidA, 15), query("BEGIN"), rowsEv(replication.DELETE_ROWS_EVENTv2, 7, []any{int32(1), "x"}), xid())
+	d.bf.fill(c, sc, []*pb.Row{{Values: []*pb.Value{text("1"), text("x")}}}, []string{k("1")}, [][]byte{[]byte("1")}, false)
+	bs = feed(t, d, gtidEv(uuidA, 16), query("BEGIN"), mark(replication.UPDATE_ROWS_EVENTv2, "high n2"), xid())
+	if <-c.outcome != "" || len(bs) != 1 || len(bs[0].GetEvents()) != 0 || bs[0].GetBackfill() == nil || !bs[0].GetFinal() {
+		t.Fatalf("empty chunk: %v", bs)
+	}
+
+	// DDL inside the window gives the chunk up.
+	c = &chunk{nonce: "n3", table: "shop.orders", id: 3}
+	d.bf.begin(c)
+	feed(t, d, gtidEv(uuidA, 17), query("BEGIN"), mark(replication.UPDATE_ROWS_EVENTv2, "low n3"), xid(),
+		gtidEv(uuidA, 18), query("CREATE TABLE x (a int)"))
+	d.bf.fill(c, sc, nil, nil, nil, true)
+	feed(t, d, gtidEv(uuidA, 19), query("BEGIN"), mark(replication.UPDATE_ROWS_EVENTv2, "high n3"), xid())
+	if why := <-c.outcome; why == "" {
+		t.Fatal("chunk kept despite DDL")
+	}
+}
