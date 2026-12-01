@@ -127,6 +127,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - {from: v1.0.0}
           - {from: v0.10.0}
           - {from: v0.9.0}
           - {from: v0.8.0}

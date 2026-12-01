@@ -2,7 +2,7 @@
 
 Each milestone ends with something that can be run and shown.
 
-Done: M0–M7 (v0.1.0), v0.2.0 to v0.10.0, v1.0.0.
+Done: M0–M7 (v0.1.0), v0.2.0 to v0.10.0, v1.0.0, v1.1.0.
 
 | # | Milestone | Done when |
 |---|---|---|
@@ -88,7 +88,7 @@ Done: M0–M7 (v0.1.0), v0.2.0 to v0.10.0, v1.0.0.
 - README: drop the early-development warning; a new demo GIF recorded from
   a script in the repo (`docs/demo.tape`), so it can be made again (done)
 
-## v1.1: MySQL source (next)
+## v1.1: MySQL source (done)
 
 - MySQL 8.0+ binlog with GTIDs, exactly-once across leader changes and
   MySQL failover, types mapped to their Postgres counterparts (design

@@ -6,7 +6,10 @@ All notable changes are listed here. The format follows
 break compatibility; from 1.0 on, the promise in README "Compatibility"
 (design D34) holds for every 1.x release.
 
-## [Unreleased]
+## [1.1.0]
+
+A MySQL source next to Postgres, with backfill and source reset. Nothing
+changes for Postgres clusters.
 
 ### Added
 
@@ -36,6 +39,8 @@ break compatibility; from 1.0 on, the promise in README "Compatibility"
   `ChangeEvent.gtid`, `Column.source_type`, `TxBatch.gtid` and `gtid_set`,
   `StatusResponse.source_kind`.
 - `make test-mysql` (MySQL 8.4 in Docker); CI runs the MySQL tests.
+- `make test-upgrade` and CI also upgrade from 1.0.0 (rolling and
+  stopped).
 
 ### Changed
 
@@ -43,8 +48,10 @@ break compatibility; from 1.0 on, the promise in README "Compatibility"
 
 ### Upgrading from 1.0
 
-- Use `--mysql-url` only once every node runs this release: 1.0 nodes do
-  not know MySQL positions. State machine snapshots then use version 9.
+- One node at a time, as usual; Postgres clusters need nothing else.
+- Use `--mysql-url` only once every node runs 1.1: 1.0 nodes do not know
+  MySQL positions. State machine snapshots then use version 9, which 1.0
+  cannot read.
 
 ## [1.0.0]
 
@@ -407,6 +414,7 @@ First release. Early development: not ready for production.
 - No Postgres failover handling yet (design D7), no initial table
   snapshot, static membership.
 
+[1.1.0]: https://github.com/Vympel87/curntvalv/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Vympel87/curntvalv/releases/tag/v1.0.0
 [0.10.0]: https://github.com/Vympel87/curntvalv/releases/tag/v0.10.0
 [0.9.0]: https://github.com/Vympel87/curntvalv/releases/tag/v0.9.0

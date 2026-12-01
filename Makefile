@@ -174,7 +174,7 @@ test-failover:
 # releases in STOPPED_UPGRADE_FROM are older than the snapshot format this
 # build sends, so only the stopped upgrade is supported from them. Each old
 # binary is built from its tag once and kept in .cache/.
-UPGRADE_FROM ?= v0.4.0 v0.5.0 v0.6.0 v0.7.0 v0.8.0 v0.9.0 v0.10.0
+UPGRADE_FROM ?= v0.4.0 v0.5.0 v0.6.0 v0.7.0 v0.8.0 v0.9.0 v0.10.0 v1.0.0
 STOPPED_UPGRADE_FROM ?= v0.2.1 v0.3.0
 
 test-upgrade: pg-up

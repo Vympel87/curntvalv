@@ -1256,7 +1256,8 @@ programs depend on. What breaks it waits for 2.0.
     TestRollingUpgrade (D29) and TestStoppedUpgrade, which stops a cluster
     of the old release after its log was cut behind snapshots and starts
     every node on the new build from the same data directories. For 1.0
-    both run from every release from 0.4 to 0.10 (`UPGRADE_FROM`). Rolling
+    both run from every release from 0.4 to 0.10 (`UPGRADE_FROM`), for 1.1
+    also from 1.0. Rolling
     upgrades from 0.2.1 and 0.3 cannot work, since those nodes cannot read
     the snapshot format a new leader sends (version 7, from 0.4), so only
     the stopped upgrade runs from them (`STOPPED_UPGRADE_FROM`). 0.1 and
