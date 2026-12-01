@@ -81,7 +81,7 @@ type decoder struct {
 
 	// Position.
 	next           uint64   // commit_lsn of the next stored transaction
-	seen           gtid.Set // stored, plus every transaction read since
+	seen           gtid.Pos // stored, plus every transaction read since
 	dirty          bool     // seen has transactions stored nowhere yet
 	partialLSN     uint64
 	partialNextSeq uint32
@@ -89,8 +89,8 @@ type decoder struct {
 
 	// Current transaction.
 	inTx      bool
-	began     bool // a BEGIN query: ends with XID or COMMIT
-	g         gtid.GTID
+	began     bool   // a BEGIN query: ends with XID or COMMIT
+	g         string // the transaction's GTID, canonical
 	timeUs    int64
 	skip      bool   // already stored
 	skipUntil uint32 // events with a lower seq are already stored
@@ -102,7 +102,7 @@ type decoder struct {
 }
 
 func newDecoder(reg Registry, limits Limits, capture *Filter, lookup Lookup, pos fsm.SourceState) (*decoder, error) {
-	stored, err := gtid.Parse(pos.GTIDSet)
+	stored, err := gtid.ParsePos(pos.GTIDSet)
 	if err != nil {
 		return nil, fmt.Errorf("mysql: stored position: %w", err)
 	}
@@ -140,7 +140,9 @@ func (d *decoder) handle(ev *replication.BinlogEvent) ([]*pb.TxBatch, error) {
 		}
 		return out, nil
 	case *replication.MariadbGTIDEvent:
-		return nil, fmt.Errorf("%w: MariaDB is not supported yet", ErrConfig)
+		// The GTID event begins the transaction; a standalone one (DDL, or
+		// a statement on a non-transactional table) has no XID.
+		return nil, d.beginTx(e.GTID.String(), int64(ev.Header.Timestamp)*1_000_000, !e.IsStandalone())
 	}
 	// Rotate, format description, previous GTIDs, heartbeats and the rest
 	// carry nothing we store.
@@ -158,18 +160,34 @@ func (d *decoder) begin(e *replication.GTIDEvent, headerTime uint32) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrProtocol, err)
 	}
-	d.inTx, d.began, d.g = true, false, g
-	d.emitted, d.seq, d.size = false, 0, 0
-	d.timeUs = int64(e.OriginalCommitTimestamp)
-	if d.timeUs == 0 {
-		d.timeUs = int64(headerTime) * 1_000_000
+	timeUs := int64(e.OriginalCommitTimestamp)
+	if timeUs == 0 {
+		timeUs = int64(headerTime) * 1_000_000
 	}
+	// MySQL begins a transaction with a BEGIN query after the GTID.
+	return d.beginTx(g.String(), timeUs, false)
+}
+
+// beginTx starts the transaction g (canonical). began is true when the
+// transaction already began, as a MariaDB GTID event says.
+func (d *decoder) beginTx(g string, timeUs int64, began bool) error {
+	if d.inTx {
+		return fmt.Errorf("%w: GTID inside a transaction", ErrProtocol)
+	}
+	if !gtid.ValidGTID(g) {
+		return fmt.Errorf("%w: gtid %q", ErrProtocol, g)
+	}
+	if f := d.seen.Flavor(); f != gtid.Unknown && f != gtid.FlavorOf(g) {
+		return fmt.Errorf("%w: a %s GTID %s for a %s position", ErrDiverged, gtid.FlavorOf(g), g, f)
+	}
+	d.inTx, d.began, d.g, d.timeUs = true, began, g, timeUs
+	d.emitted, d.seq, d.size = false, 0, 0
 	d.skip = d.seen.Contains(g)
-	d.resuming, d.skipUntil = !d.skip && g.String() == d.partialGTID, 0
+	d.resuming, d.skipUntil = !d.skip && g == d.partialGTID, 0
 	if d.resuming {
 		d.skipUntil = d.partialNextSeq
 	}
-	d.batch = &pb.TxBatch{CommitTimeUs: d.timeUs, Gtid: g.String()}
+	d.batch = &pb.TxBatch{CommitTimeUs: d.timeUs, Gtid: g}
 	return nil
 }
 
@@ -405,7 +423,9 @@ func (d *decoder) commit() ([]*pb.TxBatch, error) {
 	if d.resuming && d.seq < d.skipUntil {
 		return nil, fmt.Errorf("%w: transaction %s has %d changes, but %d are stored", ErrPartialLost, d.g, d.seq, d.skipUntil)
 	}
-	d.seen.Add(d.g)
+	if err := d.seen.Add(d.g); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrProtocol, err)
+	}
 	if !d.emitted && len(b.Events) == 0 && !d.resuming && b.Backfill == nil {
 		// Nothing captured: stored later with a position batch.
 		d.dirty = true
@@ -503,7 +523,7 @@ func (d *decoder) takePosition() *pb.TxBatch {
 
 // startAt makes set the position of a cluster that stored nothing yet:
 // ingest begins after the transactions the server had then.
-func (d *decoder) startAt(set gtid.Set) *pb.TxBatch {
+func (d *decoder) startAt(set gtid.Pos) *pb.TxBatch {
 	d.seen = set.Clone()
 	d.dirty = true
 	return d.takePosition()

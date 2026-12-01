@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -93,7 +94,19 @@ type Source struct {
 	lastErr    string
 	stats      Stats
 	failedTerm uint64
-	failErr    error // what stopped ingest in failedTerm
+	failErr    error       // what stopped ingest in failedTerm
+	flavor     gtid.Flavor // of the server the last session reached
+}
+
+// Flavor names the server the source reads: "mysql" or "mariadb" once a
+// session reached it, else "mysql".
+func (s *Source) Flavor() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.flavor == gtid.MariaDB {
+		return "mariadb"
+	}
+	return "mysql"
 }
 
 // Stats count what this node proposed to the log since it started.
@@ -277,12 +290,16 @@ func (s *Source) whileLeader(ctx context.Context, term uint64) error {
 	}
 }
 
-// server is what a session learned about the MySQL server.
+// server is what a session learned about the server: its flavor, the
+// transactions it has (MySQL gtid_executed, MariaDB gtid_binlog_pos) and
+// the ones whose binlogs are gone (MySQL gtid_purged, MariaDB the GTID
+// list at the start of its oldest binlog).
 type server struct {
-	uuid     string
+	flavor   gtid.Flavor
+	uuid     string // MySQL server_uuid
 	version  string
-	executed gtid.Set
-	purged   gtid.Set
+	executed gtid.Pos
+	purged   gtid.Pos
 }
 
 // connect opens a normal connection.
@@ -316,61 +333,174 @@ func Check(ctx context.Context, rawURL string) error {
 
 // inspect checks the binlog settings and reads the server's GTID state.
 func inspect(c *client.Conn) (server, error) {
-	r, err := c.Execute(`SELECT @@log_bin, @@binlog_format, @@binlog_row_image, @@binlog_row_metadata,
-		@@gtid_mode, @@server_uuid, @@version, @@GLOBAL.gtid_executed, @@GLOBAL.gtid_purged, @@binlog_row_value_options`)
+	r, err := c.Execute("SELECT @@version")
+	if err != nil {
+		return server{}, fmt.Errorf("mysql: read the server version: %w", err)
+	}
+	version, _ := r.GetString(0, 0)
+	if strings.Contains(strings.ToLower(version), "mariadb") {
+		return inspectMariaDB(c, version)
+	}
+	r, err = c.Execute(`SELECT @@log_bin, @@binlog_format, @@binlog_row_image, @@binlog_row_metadata,
+		@@gtid_mode, @@server_uuid, @@GLOBAL.gtid_executed, @@GLOBAL.gtid_purged, @@binlog_row_value_options`)
 	if err != nil {
 		return server{}, fmt.Errorf("mysql: read settings (MySQL 8.0 or later is needed): %w", err)
 	}
 	defer r.Close()
 	str := func(i int) string { v, _ := r.GetString(0, i); return v }
 	logBin, _ := r.GetInt(0, 0)
-	want := []struct{ name, got, want, fix string }{
+	if err := checkSettings([]setting{
 		{"log_bin", fmt.Sprint(logBin), "1", "start mysqld with --log-bin"},
 		{"binlog_format", str(1), "ROW", "SET PERSIST binlog_format = ROW"},
 		{"binlog_row_image", str(2), "FULL", "SET PERSIST binlog_row_image = FULL"},
 		{"binlog_row_metadata", str(3), "FULL", "SET PERSIST binlog_row_metadata = FULL"},
 		{"gtid_mode", str(4), "ON", "enforce_gtid_consistency = ON and gtid_mode = ON, see the MySQL manual"},
-		{"binlog_row_value_options", str(9), "", "SET PERSIST binlog_row_value_options = ''"},
+		{"binlog_row_value_options", str(8), "", "SET PERSIST binlog_row_value_options = ''"},
+	}); err != nil {
+		return server{}, err
 	}
-	for _, w := range want {
-		if !strings.EqualFold(w.got, w.want) {
-			return server{}, fmt.Errorf("%w: %s is %q, need %q (%s)", ErrConfig, w.name, w.got, w.want, w.fix)
-		}
-	}
-	srv := server{uuid: str(5), version: str(6)}
-	if strings.Contains(strings.ToLower(srv.version), "mariadb") {
-		return server{}, fmt.Errorf("%w: MariaDB is not supported yet", ErrConfig)
-	}
-	if srv.executed, err = gtid.Parse(str(7)); err != nil {
+	srv := server{flavor: gtid.MySQL, uuid: str(5), version: version}
+	executed, err := gtid.Parse(str(6))
+	if err != nil {
 		return server{}, fmt.Errorf("%w: gtid_executed: %v", ErrProtocol, err)
 	}
-	if srv.purged, err = gtid.Parse(str(8)); err != nil {
+	purged, err := gtid.Parse(str(7))
+	if err != nil {
 		return server{}, fmt.Errorf("%w: gtid_purged: %v", ErrProtocol, err)
 	}
+	srv.executed, srv.purged = gtid.PosOf(executed), gtid.PosOf(purged)
 	return srv, nil
 }
 
-// checkPosition compares the stored position with the server (design
-// D35): every stored transaction must be on the server, and every
+// binlogName matches the names binlog files have; SHOW BINLOG EVENTS takes
+// only a plain string literal.
+var binlogName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+type setting struct{ name, got, want, fix string }
+
+func checkSettings(want []setting) error {
+	for _, w := range want {
+		if !strings.EqualFold(w.got, w.want) {
+			return fmt.Errorf("%w: %s is %q, need %q (%s)", ErrConfig, w.name, w.got, w.want, w.fix)
+		}
+	}
+	return nil
+}
+
+// inspectMariaDB is inspect for MariaDB 10.5 or later (design D38).
+func inspectMariaDB(c *client.Conn, version string) (server, error) {
+	r, err := c.Execute(`SELECT @@log_bin, @@binlog_format, @@binlog_row_image, @@binlog_row_metadata,
+		@@gtid_strict_mode, @@GLOBAL.gtid_binlog_pos`)
+	if err != nil {
+		return server{}, fmt.Errorf("mysql: read settings (MariaDB 10.5 or later is needed): %w", err)
+	}
+	str := func(i int) string { v, _ := r.GetString(0, i); return v }
+	logBin, _ := r.GetInt(0, 0)
+	strict, _ := r.GetInt(0, 4)
+	if err := checkSettings([]setting{
+		{"log_bin", fmt.Sprint(logBin), "1", "start mariadbd with --log-bin"},
+		{"binlog_format", str(1), "ROW", "binlog_format = ROW in the server's configuration"},
+		{"binlog_row_image", str(2), "FULL", "binlog_row_image = FULL"},
+		{"binlog_row_metadata", str(3), "FULL", "binlog_row_metadata = FULL"},
+		{"gtid_strict_mode", fmt.Sprint(strict), "1", "gtid_strict_mode = ON"},
+	}); err != nil {
+		return server{}, err
+	}
+	executed, err := gtid.ParseList(str(5))
+	if err != nil {
+		return server{}, fmt.Errorf("%w: gtid_binlog_pos: %v", ErrProtocol, err)
+	}
+	purged, err := oldestGTIDList(c)
+	if err != nil {
+		return server{}, err
+	}
+	return server{flavor: gtid.MariaDB, version: version, executed: gtid.PosOfList(executed), purged: gtid.PosOfList(purged)}, nil
+}
+
+// oldestGTIDList reads the GTID list event at the start of the server's
+// oldest binlog: the last GTID of each domain before it, which is what the
+// server no longer has.
+func oldestGTIDList(c *client.Conn) (gtid.List, error) {
+	r, err := c.Execute("SHOW BINARY LOGS")
+	if err != nil {
+		return gtid.List{}, fmt.Errorf("%w: SHOW BINARY LOGS (GRANT BINLOG MONITOR): %v", ErrConfig, err)
+	}
+	if r.RowNumber() == 0 {
+		return gtid.List{}, fmt.Errorf("%w: the server has no binlogs", ErrConfig)
+	}
+	first, _ := r.GetString(0, 0)
+	if !binlogName.MatchString(first) {
+		return gtid.List{}, fmt.Errorf("%w: binlog name %q", ErrProtocol, first)
+	}
+	r, err = c.Execute("SHOW BINLOG EVENTS IN '" + first + "' LIMIT 10")
+	if err != nil {
+		return gtid.List{}, fmt.Errorf("%w: SHOW BINLOG EVENTS (GRANT BINLOG MONITOR): %v", ErrConfig, err)
+	}
+	for i := range r.RowNumber() {
+		if typ, _ := r.GetString(i, 2); typ == "Gtid_list" {
+			info, _ := r.GetString(i, 5)
+			l, err := gtid.ParseList(strings.Trim(info, "[] "))
+			if err != nil {
+				return gtid.List{}, fmt.Errorf("%w: GTID list %q of %s: %v", ErrProtocol, info, first, err)
+			}
+			return l, nil
+		}
+	}
+	return gtid.List{}, fmt.Errorf("%w: no GTID list at the start of %s", ErrProtocol, first)
+}
+
+// checkPosition compares the stored position with the server (designs D35,
+// D38): every stored transaction must be on the server, and every
 // transaction the server purged must be stored.
 func checkPosition(pos fsm.SourceState, srv server) error {
-	stored, err := gtid.Parse(pos.GTIDSet)
+	stored, err := gtid.ParsePos(pos.GTIDSet)
 	if err != nil {
 		return fmt.Errorf("%w: stored position: %v", ErrProtocol, err)
 	}
-	if missing := stored.Subtract(srv.executed); !missing.Empty() {
+	if !stored.Empty() && stored.Flavor() != srv.flavor {
+		return fmt.Errorf("%w: the cluster read a %s server, this one is %s", ErrDiverged, stored.Flavor(), srv.flavor)
+	}
+	if srv.flavor == gtid.MariaDB {
+		return checkMariaDB(pos, stored.List(), srv)
+	}
+	set := stored.Set()
+	if missing := set.Subtract(srv.executed.Set()); !missing.Empty() {
 		return fmt.Errorf("%w: server %s lacks %s", ErrDiverged, srv.uuid, missing)
 	}
-	lost := srv.purged.Subtract(stored)
+	purged := srv.purged.Set()
+	lost := purged.Subtract(set)
 	if pos.PartialGTID != "" {
-		if g, err := gtid.ParseGTID(pos.PartialGTID); err == nil {
-			var p gtid.Set
-			p.Add(g)
-			lost.AddSet(srv.purged.Subtract(srv.purged.Subtract(p)))
+		if g, err := gtid.ParseGTID(pos.PartialGTID); err == nil && purged.Contains(g) {
+			lost.Add(g)
 		}
 	}
 	if !lost.Empty() {
 		return fmt.Errorf("%w: purged but not stored: %s", ErrBinlogLost, lost)
+	}
+	return nil
+}
+
+func checkMariaDB(pos fsm.SourceState, stored gtid.List, srv server) error {
+	executed, purged := srv.executed.List(), srv.purged.List()
+	var lacks, lost []string
+	for _, g := range stored.Domains() {
+		if !executed.Contains(g) {
+			lacks = append(lacks, g.String())
+		}
+	}
+	if len(lacks) > 0 {
+		return fmt.Errorf("%w: server lacks transactions up to %s (it has %s)", ErrDiverged, strings.Join(lacks, ","), executed)
+	}
+	for _, g := range purged.Domains() {
+		if !stored.Contains(g) {
+			lost = append(lost, g.String())
+		}
+	}
+	if g, err := gtid.ParseMariaGTID(pos.PartialGTID); pos.PartialGTID != "" && err == nil && purged.Contains(g) {
+		lost = append(lost, g.String())
+	}
+	if len(lost) > 0 {
+		return fmt.Errorf("%w: purged but not stored: up to %s", ErrBinlogLost, strings.Join(lost, ","))
 	}
 	return nil
 }
@@ -396,6 +526,9 @@ func (s *Source) session(ctx context.Context, term uint64) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	s.flavor = srv.flavor
+	s.mu.Unlock()
 	if pos.MySQL {
 		if err := checkPosition(pos, srv); err != nil {
 			return err
@@ -433,13 +566,17 @@ func (s *Source) session(ctx context.Context, term uint64) error {
 	bdone := make(chan struct{})
 	go func() { defer close(bdone); s.runBackfills(bctx, dec.bf, term) }()
 	defer func() { cancel(); <-bdone }()
-	start, err := gm.ParseMysqlGTIDSet(dec.seen.String())
+	flavor, parse := gm.MySQLFlavor, gm.ParseMysqlGTIDSet
+	if srv.flavor == gtid.MariaDB {
+		flavor, parse = gm.MariaDBFlavor, gm.ParseMariadbGTIDSet
+	}
+	start, err := parse(dec.seen.String())
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrProtocol, err)
 	}
 	cfg := replication.BinlogSyncerConfig{
 		ServerID:                s.cfg.ServerID,
-		Flavor:                  gm.MySQLFlavor,
+		Flavor:                  flavor,
 		Host:                    s.conn.host,
 		Port:                    s.conn.port,
 		User:                    s.conn.user,
@@ -586,11 +723,35 @@ func resettable(err error) bool {
 // stored transactions the server has, plus those it purged. Ingest then
 // reads every transaction the server still has and the cluster has not
 // stored: only what is gone is skipped, and stored transactions the server
-// lacks are forgotten (they would come again if it got them later).
-func resetSet(stored gtid.Set, srv server) gtid.Set {
-	next := stored.Subtract(stored.Subtract(srv.executed))
-	next.AddSet(srv.purged)
-	return next
+// lacks are forgotten (they would come again if it got them later). For
+// MariaDB (D38) the same per domain: the stored sequence number, at most
+// the server's, at least the purged one.
+func resetSet(stored gtid.Pos, srv server) gtid.Pos {
+	if srv.flavor == gtid.MariaDB {
+		var next gtid.List
+		if stored.Flavor() == gtid.MariaDB {
+			executed := srv.executed.List()
+			for _, g := range stored.List().Domains() {
+				if e, ok := executed.Domain(g.Domain); ok {
+					if e.Seq < g.Seq {
+						g = e
+					}
+					next.Add(g)
+				}
+			}
+		}
+		for _, g := range srv.purged.List().Domains() {
+			next.Add(g) // only moves a domain forward
+		}
+		return gtid.PosOfList(next)
+	}
+	var set gtid.Set
+	if stored.Flavor() == gtid.MySQL {
+		set = stored.Set()
+		set = set.Subtract(set.Subtract(srv.executed.Set()))
+	}
+	set.AddSet(srv.purged.Set())
+	return gtid.PosOf(set)
 }
 
 // Reset moves the source to a position the server it connects to now can
@@ -638,7 +799,7 @@ func (s *Source) reset(ctx context.Context, term uint64, reason string) (uint64,
 	if !pos.MySQL {
 		return 0, nil, ErrNotFailed
 	}
-	stored, err := gtid.Parse(pos.GTIDSet)
+	stored, err := gtid.ParsePos(pos.GTIDSet)
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w: stored position: %v", ErrProtocol, err)
 	}

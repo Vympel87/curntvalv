@@ -114,9 +114,9 @@ type FSM struct {
 	mu  sync.RWMutex
 	kv  map[string][]byte
 	src SourceState
-	// gtids is the MySQL source position (design D35): every transaction
-	// stored or skipped. src.GTIDSet is its text form, kept in step.
-	gtids   gtid.Set
+	// gtids is the MySQL or MariaDB source position (designs D35, D38):
+	// every transaction stored or skipped. src.GTIDSet is its text form, kept in step.
+	gtids   gtid.Pos
 	schemas map[uint64]*pb.Schema
 	sinks   map[string]SinkPosition
 	// backfills by table ("namespace.name"), design D17.
@@ -540,7 +540,7 @@ func (f *FSM) Restore(b []byte) error {
 			rest = r
 		}
 	}
-	var gtids gtid.Set
+	var gtids gtid.Pos
 	if b[0] >= 9 {
 		set, r, ok := readBytes(rest)
 		if !ok {
@@ -551,7 +551,7 @@ func (f *FSM) Restore(b []byte) error {
 			return fmt.Errorf("%w: truncated snapshot", ErrCorrupt)
 		}
 		var err error
-		if gtids, err = gtid.Parse(string(set)); err != nil {
+		if gtids, err = gtid.ParsePos(string(set)); err != nil {
 			return fmt.Errorf("%w: snapshot gtid set: %v", ErrCorrupt, err)
 		}
 		src.MySQL, src.GTIDSet, src.PartialGTID = true, gtids.String(), string(partial)

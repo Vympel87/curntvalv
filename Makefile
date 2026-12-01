@@ -1,4 +1,4 @@
-.PHONY: test build baseline bench proto test-pg pg-up pg-down test-mysql mysql-up mysql-down test-ch ch-up ch-down test-sinks sinks-up sinks-down test-ext chaos failover-up failover-down test-failover test-upgrade
+.PHONY: test build baseline bench proto test-pg pg-up pg-down test-mysql mysql-up mysql-down test-mariadb mariadb-up mariadb-down test-ch ch-up ch-down test-sinks sinks-up sinks-down test-ext chaos failover-up failover-down test-failover test-upgrade
 
 test:
 	go vet ./...
@@ -61,6 +61,23 @@ mysql-down:
 
 test-mysql: mysql-up
 	CURNTVALV_TEST_MYSQL_URL='$(MYSQL_TEST_URL)' $(MAKE) test
+
+# The MySQL tests again, against MariaDB 11.4 (design D38): same variable,
+# another server.
+MARIADB_TEST_URL ?= mysql://root:curntvalv@127.0.0.1:53307/
+
+mariadb-up:
+	@docker inspect curntvalv-test-mariadb >/dev/null 2>&1 || docker run -d --name curntvalv-test-mariadb \
+		-p 127.0.0.1:53307:3306 -e MARIADB_ROOT_PASSWORD=curntvalv mariadb:11.4 \
+		--log-bin --server-id=1 --binlog-format=ROW --binlog-row-metadata=FULL --gtid-strict-mode=ON
+	@until docker exec curntvalv-test-mariadb mariadb -uroot -pcurntvalv -h127.0.0.1 -e 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
+
+mariadb-down:
+	docker rm -f curntvalv-test-mariadb
+
+test-mariadb: mariadb-up
+	CURNTVALV_TEST_MYSQL_URL='$(MARIADB_TEST_URL)' go test -race -count=1 ./internal/source/mysql/
+	CURNTVALV_TEST_MYSQL_URL='$(MARIADB_TEST_URL)' go test -count=1 -run 'MySQL' ./cmd/curntvalv/
 
 # Tests that need ClickHouse read CURNTVALV_TEST_CH_URL and are skipped
 # without it. test-ch starts a throwaway ClickHouse in Docker.

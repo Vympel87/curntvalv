@@ -97,10 +97,14 @@ Done: M0–M7 (v0.1.0), v0.2.0 to v0.10.0, v1.0.0, v1.1.0.
   for Postgres (D36) (done)
 - `source reset` for MySQL (accept a gap after purged binlogs) (D37) (done)
 
-## After 1.1
+## v1.2: MariaDB (next)
 
-- MariaDB (its own GTID format), then SQL Server (CDC tables) and other
-  databases as asked. Every database captures changes its own way, so
+- MariaDB 10.5+ through the MySQL source: its GTIDs, checks, reset and
+  backfill (design D38) (done)
+
+## After 1.2
+
+- SQL Server (CDC tables) and other databases as asked. Every database captures changes its own way, so
   each is a source of its own next to `internal/source/pg` and
   `internal/source/mysql`; the log, sinks and subscribers stay as they
   are.

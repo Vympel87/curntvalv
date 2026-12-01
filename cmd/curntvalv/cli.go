@@ -383,9 +383,9 @@ func sourceCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			return err
 		}
 		switch kind := st.GetSourceKind(); {
-		case kind == "mysql" && toSlot:
-			return usageErr("the source is MySQL: source reset --to-server")
-		case kind != "mysql" && toServer:
+		case (kind == "mysql" || kind == "mariadb") && toSlot:
+			return usageErr("the source is MySQL or MariaDB: source reset --to-server")
+		case kind != "mysql" && kind != "mariadb" && toServer:
 			return usageErr("the source is Postgres: source reset --to-slot")
 		}
 		resp, err := c.ResetSource(ctx, &pb.ResetSourceRequest{})

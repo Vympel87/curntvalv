@@ -6,6 +6,20 @@ All notable changes are listed here. The format follows
 break compatibility; from 1.0 on, the promise in README "Compatibility"
 (design D34) holds for every 1.x release.
 
+## [Unreleased]
+
+### Added
+
+- MariaDB 10.5+ through the MySQL source (design D38), with the same
+  `--mysql-url`: MariaDB GTIDs (`domain-server-sequence`) as positions,
+  checks and source reset per domain, backfill. Needs `gtid_strict_mode=ON`,
+  `binlog_format=ROW`, `binlog_row_metadata=FULL` and `REPLICATION SLAVE,
+  BINLOG MONITOR`. `curntvalv status` says `SOURCE mariadb`. JSON columns
+  arrive as text; UUID, INET4 and INET6 as bytes, and they cannot be
+  backfilled.
+- `make test-mariadb` (MariaDB 11.4 in Docker); CI runs the MySQL source's
+  tests against MariaDB too.
+
 ## [1.1.0]
 
 A MySQL source next to Postgres, with backfill and source reset. Nothing

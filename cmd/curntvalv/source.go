@@ -29,7 +29,7 @@ func (s pgSource) counts() (uint64, uint64, uint64) {
 
 type mysqlSource struct{ *mysqlsource.Source }
 
-func (mysqlSource) kind() string { return "mysql" }
+func (s mysqlSource) kind() string { return s.Flavor() }
 
 func (s mysqlSource) counts() (uint64, uint64, uint64) {
 	st := s.Stats()

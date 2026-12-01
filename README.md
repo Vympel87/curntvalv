@@ -1,6 +1,6 @@
 # curntValv
 
-**Postgres and MySQL CDC with a built-in, replicated event log.**
+**Postgres, MySQL and MariaDB CDC with a built-in, replicated event log.**
 Kafka-grade replay, single-binary simplicity.
 
 From 1.0 on, data directories, the gRPC API, the JSON form of a change,
@@ -9,8 +9,8 @@ the command line and the Go client stay compatible within 1.x
 [CHANGELOG.md](CHANGELOG.md); running it in production is in
 [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
-curntValv reads changes from Postgres (logical replication) or MySQL (the
-binlog), stores them in an ordered log replicated across a small cluster
+curntValv reads changes from Postgres (logical replication) or MySQL and
+MariaDB (the binlog), stores them in an ordered log replicated across a small cluster
 with Raft, and delivers them to sinks or directly to your application.
 
 ![Demo: a 3-node cluster keeps capturing changes after its leader is killed](docs/demo.gif)
@@ -61,7 +61,7 @@ curntValv aims for the first set of features with the operating cost of the seco
 
 | Area | |
 |---|---|
-| Capture | Postgres 14+ logical replication or MySQL 8.0+ binlog (GTIDs); each change stored once, also across leader changes; failover checks; backfill of existing rows; schema change events |
+| Capture | Postgres 14+ logical replication, MySQL 8.0+ or MariaDB 10.5+ binlog (GTIDs); each change stored once, also across leader changes; failover checks; backfill of existing rows; schema change events |
 | Log | Replicated with Raft (3 or 5 nodes); snapshots; retention by age and size; replay from any retained position; nodes added and removed at runtime |
 | Sinks | ClickHouse (changelog or typed mirror tables), webhooks, Kafka (transactions, tombstones), NATS JetStream, Redis Streams, Meilisearch, S3 archive |
 | Per sink | Table, operation and row filters; column selection, masks, keyed hashes, renames; whole transactions; batching and rate limits; poison change handling |
@@ -554,8 +554,28 @@ curntvalv source reset --to-server
 
 Transactions the server purged are skipped, everything it still has and
 the cluster has not stored is read, and sinks and subscribers get a
-`source_reset` event with `previous_gtid_set` and `gtid_set`. MariaDB is
-not supported yet.
+`source_reset` event with `previous_gtid_set` and `gtid_set`.
+
+**MariaDB** 10.5 or later works with the same `--mysql-url` (design D38).
+It needs GTID strict mode, and `BINLOG MONITOR` to read its oldest
+binlog's GTID list:
+
+```ini
+# my.cnf
+log_bin
+server_id = 1
+binlog_format = ROW            # MariaDB's default is MIXED
+binlog_row_metadata = FULL
+gtid_strict_mode = ON
+```
+
+```sql
+GRANT REPLICATION SLAVE, BINLOG MONITOR ON *.* TO 'curntvalv'@'%';
+```
+
+Positions and `gtid` are MariaDB GTIDs (`0-1-100`). JSON columns arrive
+as text (JSON is LONGTEXT there); UUID, INET4 and INET6 columns arrive as
+bytes and cannot be backfilled.
 
 Backfill works as below (design D36). It writes watermarks to a table,
 `curntvalv_watermark` in the URL's database unless
@@ -632,6 +652,7 @@ make test    # go vet + go test -race
 make build   # builds ./bin/curntvalv
 make test-pg # the same, plus the Postgres tests (starts Postgres in Docker)
 make test-mysql # the same, plus the MySQL tests (starts MySQL 8.4 in Docker)
+make test-mariadb # the MySQL source's tests against MariaDB 11.4 (in Docker)
 make test-ch # the same, plus the ClickHouse tests (starts ClickHouse in Docker)
 make test-sinks # the same, plus NATS, Redis, Meilisearch and Kafka (in Docker)
 make test-ext # with all of them

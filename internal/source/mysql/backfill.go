@@ -384,17 +384,24 @@ func (s *Source) writeWatermark(c *client.Conn, mark string) error {
 // the chunks are read with, the server check, and the watermark table.
 func (s *Source) prepareBackfill(c *client.Conn) error {
 	for _, q := range []string{"SET NAMES utf8mb4", "SET SESSION time_zone = '+00:00'",
-		"SET SESSION transaction_isolation = 'REPEATABLE-READ'"} {
+		"SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"} {
 		if _, err := c.Execute(q); err != nil {
 			return fmt.Errorf("mysql: %s: %w", q, err)
 		}
 	}
-	r, err := c.Execute("SELECT @@binlog_order_commits")
+	r, err := c.Execute("SELECT @@version")
 	if err != nil {
-		return fmt.Errorf("mysql: read binlog_order_commits: %w", err)
+		return fmt.Errorf("mysql: read the server version: %w", err)
 	}
-	if on, _ := r.GetInt(0, 0); on != 1 {
-		return fmt.Errorf("%w: binlog_order_commits is off (SET PERSIST binlog_order_commits = ON)", ErrBackfillTable)
+	// MariaDB always commits in binlog order (commit_ordered, design D38);
+	// MySQL does with binlog_order_commits.
+	if v, _ := r.GetString(0, 0); !strings.Contains(strings.ToLower(v), "mariadb") {
+		if r, err = c.Execute("SELECT @@binlog_order_commits"); err != nil {
+			return fmt.Errorf("mysql: read binlog_order_commits: %w", err)
+		}
+		if on, _ := r.GetInt(0, 0); on != 1 {
+			return fmt.Errorf("%w: binlog_order_commits is off (SET PERSIST binlog_order_commits = ON)", ErrBackfillTable)
+		}
 	}
 	if s.watermark == "" {
 		return fmt.Errorf("%w: no watermark table: give a database in the URL or --mysql-watermark-table DB.TABLE", ErrBackfillTable)

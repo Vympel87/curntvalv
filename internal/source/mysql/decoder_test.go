@@ -217,7 +217,7 @@ func TestDecoderStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := d.startAt(gtid.Set{})
+	p := d.startAt(gtid.Pos{})
 	if p == nil || p.GtidSet == nil || p.GetGtidSet() != "" || p.GetCommitLsn() != 1 {
 		t.Fatalf("start at empty set: %v", p)
 	}
@@ -255,7 +255,7 @@ func TestDecoderErrors(t *testing.T) {
 		"BEGIN without GTID":         {query("BEGIN")},
 		"GTID in a transaction":      {gtidEv(uuidA, 11), gtidEv(uuidA, 12)},
 		"commit outside":             {xid()},
-		"MariaDB":                    {{Header: &replication.EventHeader{}, Event: &replication.MariadbGTIDEvent{}}},
+		"empty MariaDB GTID":         {{Header: &replication.EventHeader{}, Event: &replication.MariadbGTIDEvent{}}},
 		"odd update":                 {gtidEv(uuidA, 11), tableMap(ordersMap(7, "shop")), rowsEv(replication.UPDATE_ROWS_EVENTv2, 7, []any{int32(1), "a"})},
 		"no column names": {tableMap(&replication.TableMapEvent{TableID: 1, Schema: []byte("shop"), Table: []byte("t"), ColumnCount: 1,
 			ColumnType: []byte{gm.MYSQL_TYPE_LONG}, ColumnMeta: []uint16{0}})},
@@ -320,7 +320,7 @@ func TestValues(t *testing.T) {
 }
 
 func TestCheckPosition(t *testing.T) {
-	srv := server{uuid: uuidA, executed: gtid.MustParse(uuidA + ":1-100"), purged: gtid.MustParse(uuidA + ":1-50")}
+	srv := server{flavor: gtid.MySQL, uuid: uuidA, executed: gtid.MustParsePos(uuidA + ":1-100"), purged: gtid.MustParsePos(uuidA + ":1-50")}
 	ok := []fsm.SourceState{
 		{MySQL: true, GTIDSet: uuidA + ":1-60"},
 		{MySQL: true, GTIDSet: uuidA + ":1-100"},
@@ -494,8 +494,8 @@ func TestResetSet(t *testing.T) {
 		{"", uuidA + ":1-5", "", ""},
 	}
 	for _, c := range cases {
-		srv := server{executed: gtid.MustParse(c.executed), purged: gtid.MustParse(c.purged)}
-		got := resetSet(gtid.MustParse(c.stored), srv)
+		srv := server{flavor: gtid.MySQL, executed: gtid.MustParsePos(c.executed), purged: gtid.MustParsePos(c.purged)}
+		got := resetSet(gtid.MustParsePos(c.stored), srv)
 		if got.String() != c.want {
 			t.Errorf("resetSet(%s; executed %s, purged %s) = %s, want %s", c.stored, c.executed, c.purged, got, c.want)
 		}
@@ -513,5 +513,101 @@ func TestResetSet(t *testing.T) {
 		if resettable(err) {
 			t.Errorf("%v resettable", err)
 		}
+	}
+}
+
+func TestMariaDBPositionChecks(t *testing.T) {
+	srv := server{flavor: gtid.MariaDB, executed: gtid.MustParsePos("0-1-100,1-2-50"), purged: gtid.MustParsePos("0-1-40")}
+	ok := []fsm.SourceState{
+		{MySQL: true, GTIDSet: "0-1-60,1-2-50"},
+		{MySQL: true, GTIDSet: "0-1-40"},
+		{MySQL: true, GTIDSet: "0-3-100,1-2-1"}, // another server in domain 0
+		{MySQL: true, GTIDSet: "0-1-40", PartialGTID: "0-1-41"},
+	}
+	for _, p := range ok {
+		if err := checkPosition(p, srv); err != nil {
+			t.Errorf("%+v: %v", p, err)
+		}
+	}
+	bad := []struct {
+		pos  fsm.SourceState
+		want error
+	}{
+		{fsm.SourceState{MySQL: true, GTIDSet: "0-1-39"}, ErrBinlogLost},
+		{fsm.SourceState{MySQL: true, GTIDSet: "1-2-5"}, ErrBinlogLost}, // never saw domain 0
+		{fsm.SourceState{MySQL: true, GTIDSet: "0-1-101"}, ErrDiverged},
+		{fsm.SourceState{MySQL: true, GTIDSet: "0-1-50,2-1-1"}, ErrDiverged},
+		{fsm.SourceState{MySQL: true, GTIDSet: uuidA + ":1-5"}, ErrDiverged}, // a MySQL position
+		{fsm.SourceState{MySQL: true, GTIDSet: "0-1-39", PartialGTID: "0-1-40"}, ErrBinlogLost},
+	}
+	for _, b := range bad {
+		if err := checkPosition(b.pos, srv); !errors.Is(err, b.want) {
+			t.Errorf("%+v: err %v, want %v", b.pos, err, b.want)
+		}
+	}
+	// And a MariaDB position on a MySQL server.
+	my := server{flavor: gtid.MySQL, executed: gtid.MustParsePos(uuidA + ":1-5")}
+	if err := checkPosition(fsm.SourceState{MySQL: true, GTIDSet: "0-1-1"}, my); !errors.Is(err, ErrDiverged) {
+		t.Errorf("MariaDB position on MySQL: %v", err)
+	}
+
+	cases := []struct{ stored, want string }{
+		{"0-1-60,1-2-50", "0-1-60,1-2-50"},
+		{"0-1-20", "0-1-40"},                       // purged: skip what is gone
+		{"0-1-120,1-2-10,5-1-3", "0-1-100,1-2-10"}, // lacks: clip, forget domain 5
+		{"", "0-1-40"},
+		{uuidA + ":1-5", "0-1-40"}, // another flavor: start over
+	}
+	for _, c := range cases {
+		got := resetSet(gtid.MustParsePos(c.stored), srv)
+		if got.String() != c.want {
+			t.Errorf("resetSet(%s) = %s, want %s", c.stored, got, c.want)
+		}
+		if err := checkPosition(fsm.SourceState{MySQL: true, GTIDSet: got.String()}, srv); err != nil {
+			t.Errorf("reset to %s: %v", got, err)
+		}
+	}
+}
+
+func mariaGTIDEv(g string) *replication.BinlogEvent {
+	x, _ := gm.ParseMariadbGTID(g)
+	return &replication.BinlogEvent{Header: &replication.EventHeader{Timestamp: 1700000000},
+		Event: &replication.MariadbGTIDEvent{GTID: *x}}
+}
+
+func mariaStandalone(g string) *replication.BinlogEvent {
+	ev := mariaGTIDEv(g)
+	ev.Event.(*replication.MariadbGTIDEvent).Flags = replication.BINLOG_MARIADB_FL_STANDALONE
+	return ev
+}
+
+func TestDecoderMariaDB(t *testing.T) {
+	d := newTestDecoder(t, Limits{MaxEvents: 2}, fsm.SourceState{MySQL: true, CommitLSN: 1, GTIDSet: "0-1-10"})
+	bs := feed(t, d,
+		mariaGTIDEv("0-1-11"), tableMap(ordersMap(7, "shop")), insert(1, "a"), insert(2, "b"), insert(3, "c"), xid(),
+		mariaStandalone("0-1-12"), query("ALTER TABLE orders ADD x int"),
+		mariaStandalone("0-1-13"), query("TRUNCATE orders"),
+		mariaGTIDEv("0-1-5"), tableMap(ordersMap(7, "shop")), insert(9, "old"), xid(), // stored already
+	)
+	if len(bs) != 3 || bs[0].GetGtid() != "0-1-11" || bs[0].GetFinal() || !bs[1].GetFinal() ||
+		bs[2].GetGtid() != "0-1-13" || bs[2].GetEvents()[0].GetOp() != pb.Op_OP_TRUNCATE {
+		t.Fatalf("%v", bs)
+	}
+	if bs[0].GetCommitTimeUs() != 1700000000_000000 {
+		t.Fatalf("commit time %d", bs[0].GetCommitTimeUs())
+	}
+	if p := d.takePosition(); p == nil || p.GetGtidSet() != "0-1-13" {
+		t.Fatalf("position %v", p)
+	}
+	// A MySQL GTID in a MariaDB stream.
+	if _, err := d.handle(gtidEv(uuidA, 1)); !errors.Is(err, ErrDiverged) {
+		t.Fatalf("mixed flavors: %v", err)
+	}
+	// Resuming a split MariaDB transaction.
+	pos := fsm.SourceState{MySQL: true, CommitLSN: 1, GTIDSet: "0-1-10", PartialLSN: 2, PartialNextSeq: 2, PartialGTID: "0-1-11"}
+	d = newTestDecoder(t, Limits{MaxEvents: 2}, pos)
+	bs = feed(t, d, mariaGTIDEv("0-1-11"), tableMap(ordersMap(7, "shop")), insert(1, "a"), insert(2, "b"), insert(3, "c"), xid())
+	if len(bs) != 1 || bs[0].GetCommitLsn() != 2 || bs[0].GetFirstSeq() != 2 || !bs[0].GetFinal() {
+		t.Fatalf("resumed %v", bs)
 	}
 }

@@ -164,52 +164,55 @@ func (f *FSM) storeEvents(index uint64, tb *pb.TxBatch) {
 	}
 }
 
-// applyMySQLBatch advances a MySQL position (design D35). Like Postgres
-// batches, a batch must continue the stored position exactly; the counter
-// in commit_lsn keeps batches in order and the GTID set keeps a
-// transaction from being stored twice. A batch with gtid_set only moves
-// the position past transactions without captured changes; the new set
-// must contain the stored one.
+// applyMySQLBatch advances a MySQL or MariaDB position (designs D35,
+// D38). Like Postgres batches, a batch must continue the stored position
+// exactly; the counter in commit_lsn keeps batches in order and the GTID
+// position keeps a transaction from being stored twice. A batch with
+// gtid_set only moves the position past transactions without captured
+// changes; the new position must contain the stored one. A position holds
+// GTIDs of one flavor, decided by the first one stored.
 func (f *FSM) applyMySQLBatch(index uint64, tb *pb.TxBatch) {
 	s := &f.src
 	if r := SourceReset(tb); r != nil && tb.GtidSet != nil {
 		// An operator's reset (design D37) replaces the position whatever
 		// it was, like a Postgres one.
-		set, err := gtid.Parse(tb.GetGtidSet())
+		pos, err := gtid.ParsePos(tb.GetGtidSet())
 		if err != nil || s.SystemID != 0 {
 			s.Anomalies++
 			return
 		}
-		f.gtids = set
-		s.MySQL, s.GTIDSet = true, set.String()
+		f.gtids = pos
+		s.MySQL, s.GTIDSet = true, pos.String()
 		s.CommitLSN, s.EndLSN = tb.GetCommitLsn(), tb.GetEndLsn()
 		s.PartialLSN, s.PartialNextSeq, s.PartialGTID = 0, 0, ""
 		f.lastChange = index
 		return
 	}
 	ok := s.SystemID == 0 // never on a Postgres position
-	var g gtid.GTID
+	g := tb.GetGtid()
 	switch {
 	case tb.GtidSet != nil:
-		set, err := gtid.Parse(tb.GetGtidSet())
-		ok = ok && err == nil && tb.GetGtid() == "" && len(tb.GetEvents()) == 0 && tb.GetFinal() &&
-			s.PartialLSN == 0 && tb.GetCommitLsn() > s.CommitLSN && set.ContainsSet(f.gtids)
+		pos, err := gtid.ParsePos(tb.GetGtidSet())
+		ok = ok && err == nil && g == "" && len(tb.GetEvents()) == 0 && tb.GetFinal() &&
+			s.PartialLSN == 0 && tb.GetCommitLsn() > s.CommitLSN && pos.ContainsPos(f.gtids)
 		if !ok {
 			s.Anomalies++
 			return
 		}
-		f.gtids = set
-		s.MySQL, s.GTIDSet = true, set.String()
+		f.gtids = pos
+		s.MySQL, s.GTIDSet = true, pos.String()
 		s.CommitLSN, s.EndLSN = tb.GetCommitLsn(), tb.GetEndLsn()
 		return
 	default:
-		var err error
-		g, err = gtid.ParseGTID(tb.GetGtid())
+		fl := gtid.FlavorOf(g)
+		ok = ok && gtid.ValidGTID(g) && (f.gtids.Flavor() == gtid.Unknown || f.gtids.Flavor() == fl)
+		if ok {
+			g = canonicalGTID(g)
+		}
 		if s.PartialLSN != 0 {
-			ok = ok && err == nil && tb.GetCommitLsn() == s.PartialLSN && tb.GetFirstSeq() == s.PartialNextSeq &&
-				g.String() == s.PartialGTID
+			ok = ok && tb.GetCommitLsn() == s.PartialLSN && tb.GetFirstSeq() == s.PartialNextSeq && g == s.PartialGTID
 		} else {
-			ok = ok && err == nil && tb.GetCommitLsn() > s.CommitLSN && tb.GetFirstSeq() == 0 && !f.gtids.Contains(g)
+			ok = ok && tb.GetCommitLsn() > s.CommitLSN && tb.GetFirstSeq() == 0 && !f.gtids.Contains(g)
 		}
 	}
 	if !ok {
@@ -221,14 +224,24 @@ func (f *FSM) applyMySQLBatch(index uint64, tb *pb.TxBatch) {
 		f.applyBackfillChunk(index, ch, len(tb.GetEvents()))
 	}
 	if tb.GetFinal() {
-		f.gtids.Add(g)
+		f.gtids.Add(g) // valid and of the position's flavor, checked above
 		s.MySQL, s.GTIDSet = true, f.gtids.String()
 		s.CommitLSN, s.EndLSN = tb.GetCommitLsn(), tb.GetEndLsn()
 		s.PartialLSN, s.PartialNextSeq, s.PartialGTID = 0, 0, ""
 	} else {
-		s.MySQL, s.PartialLSN, s.PartialGTID = true, tb.GetCommitLsn(), g.String()
+		s.MySQL, s.PartialLSN, s.PartialGTID = true, tb.GetCommitLsn(), g
 		s.PartialNextSeq = tb.GetFirstSeq() + uint32(len(tb.GetEvents()))
 	}
+}
+
+// canonicalGTID returns a valid GTID in its canonical form.
+func canonicalGTID(g string) string {
+	if gtid.FlavorOf(g) == gtid.MySQL {
+		x, _ := gtid.ParseGTID(g)
+		return x.String()
+	}
+	x, _ := gtid.ParseMariaGTID(g)
+	return x.String()
 }
 
 // Source returns the current ingest position.

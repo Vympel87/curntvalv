@@ -1277,8 +1277,8 @@ writes the same TxBatch entries, and its values look like Postgres values.
   information_schema queries race with DDL) and no partial JSON updates.
   The account needs only `REPLICATION SLAVE` (tested on 8.4). The
   source checks all of it at the start of every session (ErrConfig, not
-  retried). MariaDB (different GTIDs) and tagged GTIDs (MySQL 8.3) are
-  refused for now.
+  retried). Tagged GTIDs (MySQL 8.3) are refused for now; MariaDB is
+  D38.
 - **Position.** MySQL has no slot: the server keeps binlogs for
   `binlog_expire_logs_seconds`, whoever reads them. The position is
   therefore kept by the cluster, as the set of GTIDs it has read
@@ -1341,7 +1341,7 @@ writes the same TxBatch entries, and its values look like Postgres values.
 - **Several readers.** Unlike a Postgres slot, a binlog may have any
   number of readers, so no fencing is needed: an old leader that still
   reads can no longer commit (stale term) and stops within a poll.
-- **Not yet.** MariaDB is refused. Backfill is D36, source reset D37.
+- **See also.** Backfill is D36, source reset D37, MariaDB D38.
 - **Rolling upgrades.** Nodes of 1.0 do not know the MySQL fields and
   would apply MySQL batches as Postgres ones, so the MySQL source is used
   only once every node runs 1.1 (snapshot version 9 holds the GTID set
@@ -1446,6 +1446,51 @@ Postgres (D7): `curntvalv source reset --to-server`.
   passing the session checks); with MySQL, a position from another server
   stops ingest, the reset continues it, a row written afterwards arrives,
   and a second reset is refused.
+
+### D38. MariaDB
+
+The MySQL source reads MariaDB 10.5 or later with the same `--mysql-url`;
+it tells them apart by `@@version` at every session. Everything of D35 to
+D37 holds, with MariaDB's own GTIDs.
+
+- **Positions.** A MariaDB GTID is `domain-server-sequence`, and a
+  position is the last GTID of each domain (`0-1-100,1-2-7`), as
+  `@@gtid_binlog_pos` prints it and `@slave_connect_state` takes it. With
+  `gtid_strict_mode = ON` (required, checked) sequence numbers only grow
+  within a domain, so a transaction is in the position when its sequence
+  number is at most its domain's, whichever server wrote it.
+  `internal/gtid` has `List` for these and `Pos`, which holds either
+  flavor; the state machine keeps a `Pos`, tells the flavor from the text
+  (a MySQL GTID has a colon), and refuses a GTID of the other flavor than
+  the stored one as an anomaly. No new fields, no new snapshot version: the
+  stored text is the position of either flavor.
+- **What the server has and has lost.** `@@gtid_binlog_pos` stands for
+  MySQL's `gtid_executed`. MariaDB has no `gtid_purged`; the GTID list
+  event at the start of the oldest binlog (`SHOW BINARY LOGS`, then `SHOW
+  BINLOG EVENTS`, which need `BINLOG MONITOR`) is the last GTID per domain
+  before what the server still has. So: a stored domain ahead of the
+  server's is ErrDiverged, a domain of that list the stored position is
+  behind (or lacks) is ErrBinlogLost, and a reset (D37) takes per domain
+  the stored sequence number, at most the server's, at least the list's.
+  A position of the other flavor than the server is ErrDiverged.
+- **Events.** MariaDB's GTID event begins a transaction (there is no BEGIN
+  query); a standalone one (DDL, a statement on a non-transactional table)
+  ends with its query, the others with XID or COMMIT. It has no commit
+  time in microseconds, so `commit_time` has whole seconds. Annotate-rows,
+  checkpoint and GTID-list events are ignored.
+- **Backfill.** MariaDB has no `binlog_order_commits`: it always commits
+  to InnoDB in binlog order (`commit_ordered`), which is what D36 needs;
+  the concurrent-writers test passes on MariaDB too. The isolation level
+  is set with `SET SESSION TRANSACTION ISOLATION LEVEL`, which both accept.
+- **Types.** JSON is LONGTEXT in MariaDB: it arrives as text, as written.
+  MariaDB's own UUID, INET4 and INET6 types come in the binlog as their
+  stored bytes (bytea) and cannot be backfilled (refused); other types
+  map as in D35.
+- **Testing.** `make test-mariadb` (MariaDB 11.4) runs the MySQL source's
+  tests and its end-to-end tests (leader kills, backfill, ClickHouse
+  mirror) against MariaDB; CI runs them too. Unit tests cover the
+  position types, the checks and reset for both flavors, and MariaDB
+  events in the decoder.
 
 ## 4. Data model
 

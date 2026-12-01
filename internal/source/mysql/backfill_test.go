@@ -141,7 +141,7 @@ func backfilled(n *testNode) map[string]int {
 
 func (e *myEnv) fill(from, to int) {
 	e.t.Helper()
-	e.exec("SET SESSION cte_max_recursion_depth = 1000000")
+	e.recursionLimit()
 	e.exec(fmt.Sprintf("INSERT INTO %s.orders WITH RECURSIVE g(n) AS (SELECT %d UNION ALL SELECT n + 1 FROM g WHERE n < %d) "+
 		"SELECT n, concat('n', n) FROM g", e.db, from, to))
 }
@@ -403,7 +403,11 @@ func TestBackfillRowsMatchTheStream(t *testing.T) {
 		}
 	}
 	// MySQL's key order (length, then bytes), its doubles, no spaces.
-	if j, want := string(bv[26].GetData()), `{"a":{"b":null},"b":1.0,"k":[1,2.5,"x"],"aa":[],"é":"ü","long key":true}`; j != want {
+	want := `{"a":{"b":null},"b":1.0,"k":[1,2.5,"x"],"aa":[],"é":"ü","long key":true}`
+	if e.mariaDB() {
+		want = `{"k": [1, 2.5, "x"], "a": {"b": null}, "long key": true, "b": 1.0, "aa": [], "é": "ü"}` // text, as written
+	}
+	if j := string(bv[26].GetData()); j != want {
 		t.Errorf("json %s, want %s", j, want)
 	}
 }
@@ -477,5 +481,31 @@ func TestWindow(t *testing.T) {
 	w.begin(&chunk{nonce: "b"})
 	if <-c.outcome != "replaced" {
 		t.Error("replaced")
+	}
+}
+
+// MariaDB's own types (design D38): UUID and INET6 arrive as their stored
+// bytes, JSON as text, and a table with them cannot be backfilled.
+func TestMariaDBTypes(t *testing.T) {
+	e := newMyEnv(t)
+	if !e.mariaDB() {
+		t.Skip("MariaDB only")
+	}
+	e.exec("CREATE TABLE " + e.db + ".m (id int PRIMARY KEY, u uuid, i6 inet6, j json)")
+	n := startNode(t, t.TempDir())
+	src, _ := runSource(t, e.withWatermark(e.config(Limits{})), n)
+	waitStarted(t, n)
+	e.exec("INSERT INTO " + e.db + ".m VALUES (1, '123e4567-e89b-12d3-a456-426614174000', '::1', '{\"a\": 1}')")
+	waitFor(t, "row", 10*time.Second, func() bool { return len(n.events()) == 1 })
+	v := n.events()[0].values
+	if !strings.HasPrefix(v[1], `\x`) || len(v[1]) != 2+32 || !strings.HasPrefix(v[2], `\x`) || len(v[2]) != 2+32 || v[3] != `{"a": 1}` {
+		t.Fatalf("values %q", v)
+	}
+	sc, _ := n.fsm.TableSchema(e.db, "m")
+	if sc.GetColumns()[1].GetTypeOid() != oidBytea || sc.GetColumns()[3].GetTypeOid() != oidText {
+		t.Fatalf("schema %v", sc)
+	}
+	if _, _, err := src.StartBackfill(context.Background(), []string{e.db + ".m"}); !errors.Is(err, ErrBackfillTable) {
+		t.Fatalf("backfill of uuid columns: %v", err)
 	}
 }

@@ -87,6 +87,12 @@ jobs:
           docker run -d --name mysql -p 3306:3306 -e MYSQL_ROOT_PASSWORD=curntvalv mysql:8.4 \
             --gtid-mode=ON --enforce-gtid-consistency=ON --binlog-row-metadata=FULL
           until docker exec mysql mysql -uroot -pcurntvalv -h127.0.0.1 -e 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
+      # MariaDB with GTID strict mode and full row metadata (design D38).
+      - name: Start MariaDB
+        run: |
+          docker run -d --name mariadb -p 3307:3306 -e MARIADB_ROOT_PASSWORD=curntvalv mariadb:11.4 \
+            --log-bin --server-id=1 --binlog-format=ROW --binlog-row-metadata=FULL --gtid-strict-mode=ON
+          until docker exec mariadb mariadb -uroot -pcurntvalv -h127.0.0.1 -e 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
       - uses: actions/checkout@v4
       # An S3-compatible store that checks signatures, with a test bucket.
       - name: Start SeaweedFS S3
@@ -102,6 +108,12 @@ jobs:
         run: |
           set -o pipefail
           make test 2>&1 | tee test.log
+      # The MySQL source's tests again, against MariaDB.
+      - name: MariaDB tests
+        run: |
+          set -o pipefail
+          CURNTVALV_TEST_MYSQL_URL=mysql://root:curntvalv@127.0.0.1:3307/ go test -race -count=1 ./internal/source/mysql/ 2>&1 | tee -a test.log
+          CURNTVALV_TEST_MYSQL_URL=mysql://root:curntvalv@127.0.0.1:3307/ go test -count=1 -run MySQL ./cmd/curntvalv/ 2>&1 | tee -a test.log
       # Annotations are readable without access to the job log: name the
       # failing tests and a few lines of their output.
       - name: Report failed tests

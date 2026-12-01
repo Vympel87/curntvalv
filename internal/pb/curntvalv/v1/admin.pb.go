@@ -292,7 +292,8 @@ type StatusResponse struct {
 	ConfigIndex uint64 `protobuf:"varint,17,opt,name=config_index,json=configIndex,proto3" json:"config_index,omitempty"`
 	// Named subscriptions (replicated), by name.
 	Subscriptions []*SubscriptionStatus `protobuf:"bytes,18,rep,name=subscriptions,proto3" json:"subscriptions,omitempty"`
-	// Kind of the source on this node: "postgres" or "mysql" (design D35);
+	// Kind of the source on this node: "postgres", "mysql" or "mariadb"
+	// (designs D35, D38);
 	// empty without one, and from nodes before 1.1 (which only had
 	// Postgres).
 	SourceKind    string `protobuf:"bytes,19,opt,name=source_kind,json=sourceKind,proto3" json:"source_kind,omitempty"`

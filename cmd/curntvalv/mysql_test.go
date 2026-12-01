@@ -13,16 +13,34 @@ import (
 	"github.com/go-mysql-org/go-mysql/client"
 
 	"github.com/Vympel87/curntvalv/internal/event"
+	"github.com/Vympel87/curntvalv/internal/gtid"
 )
 
 // myFixture is a database of its own on the test MySQL server
 // (CURNTVALV_TEST_MYSQL_URL), dropped when the test ends.
 type myFixture struct {
-	t   *testing.T
-	url string // with the database
-	db  string
-	c   *client.Conn
-	cfg *url.URL
+	t       *testing.T
+	url     string // with the database
+	db      string
+	c       *client.Conn
+	cfg     *url.URL
+	mariaDB bool
+}
+
+// kind is how status names the source.
+func (f *myFixture) kind() string {
+	if f.mariaDB {
+		return "mariadb"
+	}
+	return "mysql"
+}
+
+// recursion lets a recursive query generate many rows.
+func (f *myFixture) recursion() string {
+	if f.mariaDB {
+		return "SET SESSION max_recursive_iterations = 1000000"
+	}
+	return "SET SESSION cte_max_recursion_depth = 1000000"
 }
 
 func newMyFixture(t *testing.T) *myFixture {
@@ -43,6 +61,10 @@ func newMyFixture(t *testing.T) *myFixture {
 	f := &myFixture{t: t, c: c, cfg: u, db: fmt.Sprintf("e2e_%d", time.Now().UnixNano()%1_000_000_000)}
 	f.exec("CREATE DATABASE " + f.db)
 	f.exec("CREATE TABLE " + f.db + ".rows_t (id int PRIMARY KEY)")
+	if r, err := c.Execute("SELECT @@version"); err == nil {
+		v, _ := r.GetString(0, 0)
+		f.mariaDB = strings.Contains(strings.ToLower(v), "mariadb")
+	}
 	u2 := *u
 	u2.Path = "/" + f.db
 	f.url = u2.String()
@@ -134,7 +156,7 @@ func TestEndToEndMySQLNoLossNoDuplicates(t *testing.T) {
 	for _, e := range events {
 		id, _ := e.After["id"].(string)
 		seen[id]++
-		if e.GTID == "" || !strings.Contains(e.GTID, ":") {
+		if !gtid.ValidGTID(e.GTID) {
 			t.Fatalf("event without a GTID: %+v", e)
 		}
 		if l, ok := gtids[e.GTID]; ok && l != e.LSN {
@@ -173,7 +195,7 @@ func TestEndToEndMySQLNoLossNoDuplicates(t *testing.T) {
 	checkConsumer("subscriber", sub.ids)
 
 	status := c.mustCLI("status")
-	if !strings.Contains(status, "SOURCE mysql: running") {
+	if !strings.Contains(status, "SOURCE "+f.kind()+": running") {
 		t.Fatalf("status:\n%s", status)
 	}
 	if n := c.logCount("ingest started"); n < 4 {
@@ -257,7 +279,7 @@ func TestEndToEndMySQLClickHouseMirror(t *testing.T) {
 func TestEndToEndMySQLBackfill(t *testing.T) {
 	f := newMyFixture(t)
 	const before = 40_000
-	f.exec("SET SESSION cte_max_recursion_depth = 1000000")
+	f.exec(f.recursion())
 	f.exec(fmt.Sprintf("INSERT INTO %s.rows_t WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < %d) SELECT n FROM g", f.db, before))
 	table := f.db + ".rows_t"
 	c := newE2EWith(t, f.env(), f.args()...)

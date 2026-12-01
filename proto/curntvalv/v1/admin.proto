@@ -91,7 +91,8 @@ message StatusResponse {
   uint64 config_index = 17;
   // Named subscriptions (replicated), by name.
   repeated SubscriptionStatus subscriptions = 18;
-  // Kind of the source on this node: "postgres" or "mysql" (design D35);
+  // Kind of the source on this node: "postgres", "mysql" or "mariadb"
+  // (designs D35, D38);
   // empty without one, and from nodes before 1.1 (which only had
   // Postgres).
   string source_kind = 19;

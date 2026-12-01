@@ -105,8 +105,11 @@ For Postgres failover follow the README section "Postgres failover"
 
 ## MySQL
 
-MySQL 8.0 or later, set up as in the README section "MySQL" (GTIDs,
-`binlog_row_metadata = FULL`, an account with `REPLICATION SLAVE`).
+MySQL 8.0 or later, or MariaDB 10.5 or later, set up as in the README
+section "MySQL" (GTIDs, `binlog_row_metadata = FULL`, an account with
+`REPLICATION SLAVE`; MariaDB also `gtid_strict_mode` and `BINLOG
+MONITOR`). For MariaDB read `gtid_binlog_pos` where this says
+`gtid_executed`; its retention is `binlog_expire_logs_seconds` too.
 
 **Binlog retention is the buffer.** MySQL removes binlogs after
 `binlog_expire_logs_seconds` (default 30 days) whether curntValv read them

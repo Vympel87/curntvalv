@@ -259,10 +259,9 @@ func TestIngestChanges(t *testing.T) {
 		t.Fatalf("keys: %+v", evs)
 	}
 	src := n.fsm.Source()
-	set := gtid.MustParse(src.GTIDSet)
+	set := gtid.MustParsePos(src.GTIDSet)
 	for _, ev := range evs {
-		g, _ := gtid.ParseGTID(ev.gtid)
-		if !set.Contains(g) {
+		if !set.Contains(ev.gtid) {
 			t.Fatalf("stored set %s lacks %s", src.GTIDSet, ev.gtid)
 		}
 	}
@@ -281,15 +280,42 @@ func TestIngestChanges(t *testing.T) {
 	}
 }
 
-func (e *myEnv) serverExecuted() gtid.Set {
+// serverExecuted is the server's position: MySQL's gtid_executed or
+// MariaDB's gtid_binlog_pos.
+func (e *myEnv) serverExecuted() gtid.Pos {
 	e.t.Helper()
-	r, err := e.c.Execute("SELECT @@GLOBAL.gtid_executed")
+	q := "SELECT @@GLOBAL.gtid_executed"
+	if e.mariaDB() {
+		q = "SELECT @@GLOBAL.gtid_binlog_pos"
+	}
+	r, err := e.c.Execute(q)
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	defer r.Close()
 	s, _ := r.GetString(0, 0)
-	return gtid.MustParse(s)
+	return gtid.MustParsePos(s)
+}
+
+// mariaDB reports whether the test server is MariaDB.
+func (e *myEnv) mariaDB() bool {
+	e.t.Helper()
+	r, err := e.c.Execute("SELECT @@version")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	v, _ := r.GetString(0, 0)
+	return strings.Contains(strings.ToLower(v), "mariadb")
+}
+
+// recursionLimit lets recursive queries generate many rows (MySQL).
+func (e *myEnv) recursionLimit() {
+	e.t.Helper()
+	if e.mariaDB() {
+		e.exec("SET SESSION max_recursive_iterations = 1000000")
+	} else {
+		e.exec("SET SESSION cte_max_recursion_depth = 1000000")
+	}
 }
 
 func TestColumnTypes(t *testing.T) {
@@ -315,6 +341,9 @@ func TestColumnTypes(t *testing.T) {
 		"-2147483648", "4294967295", "-9223372036854775808", "-1234567.125", "1.5", "0.1", "1000000001", "2024", "2024-02-29",
 		"-12:34:56.789", "2024-02-29 23:59:59.123456", "2024-02-29 00:00:00.25+00", "ab", "héllo", "text",
 		`\x0102`, `\xff`, `\x00ff`, "green", "a,c", `{"k":[1,2.5,"x"]}`, "café", "<null>"}
+	if e.mariaDB() {
+		want[26] = `{"k": [1, 2.5, "x"]}` // JSON is text in MariaDB: as written
+	}
 	if len(got) != len(want) {
 		t.Fatalf("%d values: %q", len(got), got)
 	}
@@ -327,6 +356,9 @@ func TestColumnTypes(t *testing.T) {
 	types := map[string]uint32{"id": oidNumeric, "tu": oidInt2, "su": oidInt4, "iu": oidInt8, "d": oidNumeric,
 		"bt": oidVarbit, "tm": oidInterval, "dtm": oidTimestamp, "ts": oidTimestampTZ, "bn": oidBytea, "bl": oidBytea,
 		"tx": oidText, "j": oidJSONB, "e": oidText}
+	if e.mariaDB() {
+		types["j"] = oidText
+	}
 	for _, c := range sc.GetColumns() {
 		if w, ok := types[c.GetName()]; ok && c.GetTypeOid() != w {
 			t.Errorf("column %s: oid %d (%s), want %d", c.GetName(), c.GetTypeOid(), c.GetSourceType(), w)
@@ -447,6 +479,9 @@ func TestSessionChecksPosition(t *testing.T) {
 	n := startNode(t, t.TempDir())
 	// A position from another server.
 	other := "5ab5e5f0-71ca-11e1-9e33-c80aa9429562:1-3"
+	if e.mariaDB() {
+		other = "9-1-3" // a domain the server does not have
+	}
 	data, err := fsm.EncodeTxBatch(&pb.TxBatch{CommitLsn: 1, EndLsn: 1, GtidSet: &other, Final: true})
 	if err != nil {
 		t.Fatal(err)

@@ -190,3 +190,46 @@ func TestMySQLSourceReset(t *testing.T) {
 		t.Fatalf("bad reset applied: %+v", got)
 	}
 }
+
+func TestMariaDBBatches(t *testing.T) {
+	f := New()
+	applyBatch(t, f, 1, myPos(1, "0-1-10,1-2-5"))
+	applyBatch(t, f, 2, myTx(2, "0-1-11", 0, true, 1))
+	applyBatch(t, f, 3, myTx(3, "1-3-6", 0, false, 2)) // partial, another server in domain 1
+	applyBatch(t, f, 4, myTx(3, "1-3-6", 2, true, 1))
+	want := SourceState{MySQL: true, CommitLSN: 3, EndLSN: 3, GTIDSet: "0-1-11,1-3-6"}
+	if got := f.Source(); got != want {
+		t.Fatalf("%+v, want %+v", got, want)
+	}
+	bad := []*pb.TxBatch{
+		myTx(4, "0-1-11", 0, true, 1),  // stored already
+		myTx(4, "0-2-3", 0, true, 1),   // older in its domain
+		myTx(4, myU1+":1", 0, true, 1), // a MySQL gtid
+		myTx(4, "0-1", 0, true, 1),     // bad
+		myPos(4, "0-1-20"),             // loses domain 1
+		myPos(4, myU1+":1-9"),          // another flavor
+	}
+	for i, tb := range bad {
+		applyBatch(t, f, uint64(10+i), tb)
+	}
+	if got := f.Source(); got.Anomalies != uint64(len(bad)) || got.GTIDSet != want.GTIDSet {
+		t.Fatalf("after bad batches %+v", got)
+	}
+	applyBatch(t, f, 20, myPos(4, "0-1-20,1-3-6,2-1-1"))
+	snap := mustSnapshot(t, f)
+	g := New()
+	if err := g.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	applyBatch(t, g, 21, myTx(5, "2-1-2", 0, true, 1))
+	if got := g.Source(); got.GTIDSet != "0-1-20,1-3-6,2-1-2" || got.Anomalies != uint64(len(bad)) {
+		t.Fatalf("after restore %+v", got)
+	}
+	// An empty start position takes either flavor.
+	h := New()
+	applyBatch(t, h, 1, myPos(1, ""))
+	applyBatch(t, h, 2, myTx(2, "0-1-1", 0, true, 1))
+	if got := h.Source(); got.GTIDSet != "0-1-1" || got.Anomalies != 0 {
+		t.Fatalf("%+v", got)
+	}
+}

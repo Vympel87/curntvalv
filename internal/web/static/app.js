@@ -56,7 +56,7 @@ function renderPipeline(p) {
     $("backfills-box").hidden = true;
     return;
   }
-  $("source-label").textContent = p.source_kind === "mysql" ? "MySQL source" : "Postgres source";
+  $("source-label").textContent = {mysql: "MySQL source", mariadb: "MariaDB source"}[p.source_kind] || "Postgres source";
   $("source").replaceChildren(p.source_state ? badge(p.source_state) : "not configured");
   $("source-error").textContent = p.source_error || "";
 
