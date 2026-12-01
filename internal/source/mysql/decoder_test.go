@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -478,5 +479,39 @@ func TestDecoderWatermarks(t *testing.T) {
 	feed(t, d, gtidEv(uuidA, 19), query("BEGIN"), mark(replication.UPDATE_ROWS_EVENTv2, "high n3"), xid())
 	if why := <-c.outcome; why == "" {
 		t.Fatal("chunk kept despite DDL")
+	}
+}
+
+func TestResetSet(t *testing.T) {
+	const uuidC = "5ab5e5f0-71ca-11e1-9e33-c80aa9429562"
+	cases := []struct{ stored, executed, purged, want string }{
+		// Purged before read: skip only what is gone.
+		{uuidA + ":1-40", uuidA + ":1-100", uuidA + ":1-50", uuidA + ":1-50"},
+		// A replica that lacks stored transactions: forget them.
+		{uuidA + ":1-60," + uuidC + ":1-3", uuidA + ":1-55," + uuidB + ":1-2", "", uuidA + ":1-55"},
+		// Both.
+		{uuidA + ":1-10:20-30", uuidA + ":1-25", uuidA + ":1-15", uuidA + ":1-15:20-25"},
+		{"", uuidA + ":1-5", "", ""},
+	}
+	for _, c := range cases {
+		srv := server{executed: gtid.MustParse(c.executed), purged: gtid.MustParse(c.purged)}
+		got := resetSet(gtid.MustParse(c.stored), srv)
+		if got.String() != c.want {
+			t.Errorf("resetSet(%s; executed %s, purged %s) = %s, want %s", c.stored, c.executed, c.purged, got, c.want)
+		}
+		// The new position always passes the session's checks.
+		if err := checkPosition(fsm.SourceState{MySQL: true, GTIDSet: got.String()}, srv); err != nil {
+			t.Errorf("%s: %v", got, err)
+		}
+	}
+	for _, err := range []error{ErrBinlogLost, ErrDiverged, fmt.Errorf("x: %w", ErrPartialLost)} {
+		if !resettable(err) {
+			t.Errorf("%v not resettable", err)
+		}
+	}
+	for _, err := range []error{ErrConfig, ErrProtocol, ErrPostgresPosition, nil} {
+		if resettable(err) {
+			t.Errorf("%v resettable", err)
+		}
 	}
 }

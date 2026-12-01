@@ -95,6 +95,7 @@ flag sink --token-file string
 flag source --addr string
 flag source --timeout duration
 flag source --tls-ca string
+flag source --to-server
 flag source --to-slot
 flag source --token-file string
 flag status --addr string

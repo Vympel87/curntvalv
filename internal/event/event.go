@@ -154,6 +154,9 @@ type ResetJSON struct {
 	SystemID         uint64 `json:"system_id,string"`
 	Timeline         uint32 `json:"timeline"`
 	Reason           string `json:"reason,omitempty"`
+	// MySQL source (design D37): the GTID sets before and after.
+	PreviousGTIDSet string `json:"previous_gtid_set,omitempty"`
+	GTIDSet         string `json:"gtid_set,omitempty"`
 }
 
 // CommitTime returns the commit time of the transaction.
@@ -177,6 +180,7 @@ func (c Change) JSON() JSON {
 		j.Reset = &ResetJSON{
 			PreviousLSN: FormatLSN(r.GetPreviousLsn()), PreviousSystemID: r.GetPreviousSystemId(), PreviousTimeline: r.GetPreviousTimeline(),
 			LSN: FormatLSN(r.GetLsn()), SystemID: r.GetSystemId(), Timeline: r.GetTimeline(), Reason: r.GetReason(),
+			PreviousGTIDSet: r.GetPreviousGtidSet(), GTIDSet: r.GetGtidSet(),
 		}
 	}
 	cols := c.Schema.GetColumns()

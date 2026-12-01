@@ -38,6 +38,16 @@ func TestEndToEndSourceReset(t *testing.T) {
 		t.Fatal("the log does not say how to continue")
 	}
 
+	// The MySQL flag does not reset a Postgres source, nor do both or none.
+	for _, args := range [][]string{{"--to-server"}, {"--to-slot", "--to-server"}, {}} {
+		if _, err := c.cli(append([]string{"source", "reset"}, args...)...); err == nil {
+			t.Fatalf("source reset %v accepted", args)
+		}
+	}
+	if st, _ := c.cli("status"); !strings.Contains(st, "failed") {
+		t.Fatalf("a refused reset changed the source:\n%s", st)
+	}
+
 	out := c.mustCLI("source", "reset", "--to-slot")
 	if !strings.Contains(out, "source reset (index") || !strings.Contains(out, "source_reset event") {
 		t.Fatalf("reset output: %s", out)

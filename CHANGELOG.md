@@ -18,13 +18,19 @@ break compatibility; from 1.0 on, the promise in README "Compatibility"
   and MySQL failovers to a replica with the same GTIDs lose and repeat
   nothing; purged or missing binlogs stop ingest with the reason. MySQL
   types are written as their Postgres counterparts, so every sink works
-  unchanged. `source reset` and MariaDB are not supported yet.
+  unchanged. MariaDB is not supported yet.
 - Backfill for MySQL (design D36): `curntvalv backfill start|cancel` and
   `--backfill-initial` as for Postgres, with watermarks written to a table
   (`--mysql-watermark-table`, default `curntvalv_watermark` in the URL's
   database, created if missing). Needs `binlog_order_commits=ON` (the
   default), `SELECT` on the tables and `INSERT, UPDATE` on the watermark
   table. Backfilled rows equal the stream's, type for type.
+- `curntvalv source reset --to-server` for MySQL (design D37): after purged
+  binlogs or a server that lacks stored transactions, continue with what
+  the server still has (only what is gone is skipped). The `source_reset`
+  event carries `previous_gtid_set` and `gtid_set` (JSON, Go client,
+  `SourceReset` in gRPC). `--to-slot` stays the Postgres flag; the CLI
+  refuses a flag that does not fit the source before anything changes.
 - JSON form, webhook body and Go client: `gtid` on changes of a MySQL
   source, `columns[].source_type` (the MySQL type) in schema events. gRPC:
   `ChangeEvent.gtid`, `Column.source_type`, `TxBatch.gtid` and `gtid_set`,

@@ -73,9 +73,9 @@ var (
 	ErrDiverged = errors.New("mysql: the stored position has transactions this server does not have; refusing to continue")
 	// ErrPostgresPosition means the cluster stores a Postgres position.
 	ErrPostgresPosition = errors.New("mysql: the cluster holds changes of a Postgres source; one cluster reads one source")
-	// ErrUnsupported is returned by operations the MySQL source does not
-	// have yet.
-	ErrUnsupported = errors.New("mysql: not supported by the MySQL source yet")
+	// ErrNotFailed is returned by Reset when ingest has not stopped because
+	// of its position.
+	ErrNotFailed = errors.New("mysql: ingest has not stopped because of its position on this node; a source reset is only for that")
 )
 
 // Source runs the MySQL ingest on whichever node is the Raft leader.
@@ -93,6 +93,7 @@ type Source struct {
 	lastErr    string
 	stats      Stats
 	failedTerm uint64
+	failErr    error // what stopped ingest in failedTerm
 }
 
 // Stats count what this node proposed to the log since it started.
@@ -204,7 +205,9 @@ func (s *Source) Run(ctx context.Context) error {
 		}
 		if st.State != raft.StateLeader {
 			s.mu.Lock()
-			s.health = "standby"
+			if s.health != "resetting" {
+				s.health = "standby"
+			}
 			s.mu.Unlock()
 			continue
 		}
@@ -224,10 +227,14 @@ func (s *Source) Run(ctx context.Context) error {
 			s.setHealth("standby", nil)
 		case isFatal(err):
 			s.mu.Lock()
-			s.failedTerm = st.Term
+			s.failedTerm, s.failErr = st.Term, err
 			s.mu.Unlock()
 			s.setHealth("failed", err)
-			s.log.Error("ingest stopped; fix the cause and restart the node or move leadership", "err", err)
+			if resettable(err) {
+				s.log.Error("ingest stopped; to accept the gap and continue with what the server has, run `curntvalv source reset --to-server` (design D37)", "err", err)
+			} else {
+				s.log.Error("ingest stopped; fix the cause and restart the node or move leadership", "err", err)
+			}
 		default:
 			s.setHealth("retrying", err)
 			s.log.Warn("ingest interrupted, retrying", "err", err, "retry_in", backoff)
@@ -569,10 +576,99 @@ func (st *stream) run(ctx context.Context, streamer *replication.BinlogStreamer,
 	}
 }
 
-// Reset is not available for MySQL yet: a source that stopped needs the
-// cause fixed (design D35).
-func (s *Source) Reset(context.Context) (uint64, *pb.SourceReset, error) {
-	return 0, nil, fmt.Errorf("%w: source reset", ErrUnsupported)
+// resettable reports the errors a source reset is for: the stored
+// position does not fit the server.
+func resettable(err error) bool {
+	return errors.Is(err, ErrBinlogLost) || errors.Is(err, ErrDiverged) || errors.Is(err, ErrPartialLost)
+}
+
+// resetSet is the position a reset continues after (design D37): the
+// stored transactions the server has, plus those it purged. Ingest then
+// reads every transaction the server still has and the cluster has not
+// stored: only what is gone is skipped, and stored transactions the server
+// lacks are forgotten (they would come again if it got them later).
+func resetSet(stored gtid.Set, srv server) gtid.Set {
+	next := stored.Subtract(stored.Subtract(srv.executed))
+	next.AddSet(srv.purged)
+	return next
+}
+
+// Reset moves the source to a position the server it connects to now can
+// continue from (resetSet) and stores an OP_SOURCE_RESET event with the
+// old and the new GTID set. It is for a source stopped by its position
+// (ErrBinlogLost, ErrDiverged, ErrPartialLost) and works only on the leader
+// whose source failed in the current term. Changes between the two
+// positions may be missing or repeated; the event tells sinks and
+// subscribers so. Ingest starts again afterwards.
+func (s *Source) Reset(ctx context.Context) (uint64, *pb.SourceReset, error) {
+	st, err := s.node.Status(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	if st.State != raft.StateLeader {
+		return 0, nil, &raft.NotLeaderError{Leader: st.Leader}
+	}
+	s.mu.Lock()
+	if s.health != "failed" || s.failedTerm != st.Term || !resettable(s.failErr) {
+		s.mu.Unlock()
+		return 0, nil, ErrNotFailed
+	}
+	reason := s.lastErr
+	s.health = "resetting"
+	s.mu.Unlock()
+
+	idx, r, err := s.reset(ctx, st.Term, reason)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil {
+		s.health = "failed" // keep the error that stopped ingest
+		return 0, nil, err
+	}
+	s.failedTerm, s.failErr, s.health, s.lastErr = 0, nil, "standby", ""
+	s.log.Warn("source reset: ingest continues with what the server has", "previous", r.GetPreviousGtidSet(),
+		"gtid_set", r.GetGtidSet(), "index", idx)
+	return idx, r, nil
+}
+
+func (s *Source) reset(ctx context.Context, term uint64, reason string) (uint64, *pb.SourceReset, error) {
+	if _, err := s.node.ReadIndex(ctx); err != nil {
+		return 0, nil, err
+	}
+	pos := s.state.Source()
+	if !pos.MySQL {
+		return 0, nil, ErrNotFailed
+	}
+	stored, err := gtid.Parse(pos.GTIDSet)
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: stored position: %v", ErrProtocol, err)
+	}
+	c, err := s.connect(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer c.Close()
+	srv, err := inspect(c)
+	if err != nil {
+		return 0, nil, err
+	}
+	set := resetSet(stored, srv).String()
+	n := max(pos.CommitLSN, pos.PartialLSN) + 1
+	r := &pb.SourceReset{PreviousLsn: pos.CommitLSN, Lsn: n, Reason: reason, PreviousGtidSet: pos.GTIDSet, GtidSet: set}
+	tb := &pb.TxBatch{CommitLsn: n, EndLsn: n, Final: true, CommitTimeUs: time.Now().UnixMicro(), GtidSet: &set,
+		Events: []*pb.Event{{Op: pb.Op_OP_SOURCE_RESET, SourceReset: r}}}
+	data, err := fsm.EncodeTxBatch(tb)
+	if err != nil {
+		return 0, nil, err
+	}
+	p, err := s.node.ProposeAsync(ctx, term, data)
+	if err != nil {
+		return 0, nil, err
+	}
+	idx, err := p.Wait(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	return idx, r, nil
 }
 
 // warnOnly passes on records of level warn and above.

@@ -51,6 +51,28 @@ func (n *testNode) logged() []loggedEvent {
 	}
 }
 
+// loggedAll returns every stored event, also those without a schema.
+func (n *testNode) loggedAll() []*pb.Event {
+	n.t.Helper()
+	var out []*pb.Event
+	from := uint64(0)
+	for {
+		es, err := n.node.ReadCommitted(context.Background(), from, 500)
+		if err != nil {
+			n.t.Fatal(err)
+		}
+		if len(es) == 0 {
+			return out
+		}
+		for _, e := range es {
+			from = e.Index + 1
+			if tb, ok, _ := fsm.DecodeTxBatch(e.Data); ok {
+				out = append(out, tb.GetEvents()...)
+			}
+		}
+	}
+}
+
 // replay applies the stored events of table in log order, the way a
 // consumer keyed by the first column would, and returns id → note.
 func replay(evs []loggedEvent, table string) map[string]string {

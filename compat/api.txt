@@ -187,6 +187,8 @@ field curntvalv.v1.SourceReset 4 lsn uint64
 field curntvalv.v1.SourceReset 5 system_id uint64
 field curntvalv.v1.SourceReset 6 timeline uint32
 field curntvalv.v1.SourceReset 7 reason string
+field curntvalv.v1.SourceReset 8 previous_gtid_set string
+field curntvalv.v1.SourceReset 9 gtid_set string
 field curntvalv.v1.StartBackfillRequest 1 tables repeated string
 field curntvalv.v1.StartBackfillResponse 1 index uint64
 field curntvalv.v1.StartBackfillResponse 2 tables repeated string

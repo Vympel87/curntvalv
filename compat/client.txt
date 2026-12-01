@@ -37,7 +37,9 @@ field Options.SchemaChanges bool
 field Options.StartLatest bool
 field Options.Tables []string
 field Options.Transactions bool
+field Reset.GTIDSet string
 field Reset.LSN string
+field Reset.PreviousGTIDSet string
 field Reset.PreviousLSN string
 field Reset.PreviousSystemID uint64
 field Reset.PreviousTimeline uint32
@@ -67,7 +69,9 @@ json Change.index uint64
 json Change.lsn string
 json Change.op client.Op
 json Change.reset *client.Reset omitempty
+json Change.reset.gtid_set string omitempty
 json Change.reset.lsn string
+json Change.reset.previous_gtid_set string omitempty
 json Change.reset.previous_lsn string
 json Change.reset.previous_system_id uint64 string
 json Change.reset.previous_timeline uint32

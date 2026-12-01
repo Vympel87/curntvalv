@@ -545,9 +545,17 @@ MySQL has no replication slot: it keeps binlogs for
 cluster stores which GTIDs it has read, so a new leader, or a MySQL replica
 promoted with the same GTIDs, continues exactly where the last one
 stopped. If the server purged binlogs the cluster had not read, or lacks
-transactions it stored, ingest stops and `status` says why.
-`source reset` is not available for MySQL yet; MariaDB is not supported
-yet.
+transactions it stored, ingest stops and `status` says why. To accept
+the gap and go on with what the server still has (design D37):
+
+```bash
+curntvalv source reset --to-server
+```
+
+Transactions the server purged are skipped, everything it still has and
+the cluster has not stored is read, and sinks and subscribers get a
+`source_reset` event with `previous_gtid_set` and `gtid_set`. MariaDB is
+not supported yet.
 
 Backfill works as below (design D36). It writes watermarks to a table,
 `curntvalv_watermark` in the URL's database unless

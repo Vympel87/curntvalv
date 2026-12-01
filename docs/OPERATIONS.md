@@ -121,9 +121,10 @@ volume over that period.
 promoted replica with GTIDs has the same transactions, so ingest goes on
 from the stored GTID set. A replica that lacks transactions the cluster
 stored stops ingest with "does not have" (ErrDiverged): the changes in
-between exist only in the log, and a `source reset` for MySQL does not
-exist yet, so point the URL back at a server that has them, or start over
-(below).
+between exist only in the log. Point the URL back at a server that has
+them, or accept the gap with `curntvalv source reset --to-server`: the
+cluster forgets those transactions and continues with what the server
+has.
 
 **Tables without a primary key** are captured, but their changes have no
 key columns: sinks that upsert by key (mirrors, Meilisearch, Kafka keys)
@@ -214,7 +215,7 @@ What a node loses and how it comes back:
 | A majority's disks lost | The log on those nodes is gone | See "Starting over" |
 | Postgres failover | Followed if safe, else ingest stops with a reason | README, "Postgres failover"; `curntvalv source reset --to-slot` accepts a gap |
 | MySQL failover | Followed when the new primary has every stored GTID, else ingest stops | MySQL above |
-| MySQL purged unread binlogs | Ingest stops (`purged binlogs`) | The changes are gone; start over (below) and rebuild targets |
+| MySQL purged unread binlogs | Ingest stops (`purged binlogs`) | The changes are gone: `curntvalv source reset --to-server`, then backfill the tables whose targets must be complete |
 | A sink target down | Its runner retries with backoff; the log keeps the changes (policy block) | Fix the target; delivery resumes where it stopped |
 | A change a sink always refuses | The sink retries it forever (on_error=retry) | Fix the data or target, or use `on_error=skip`; `curntvalv sink skipped NAME` |
 | Sink behind retention (policy drop) | The sink stops (`failed`) | `curntvalv sink reset NAME --to earliest` (changes in between are lost to it) |

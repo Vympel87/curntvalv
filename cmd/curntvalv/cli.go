@@ -357,16 +357,18 @@ func sinkCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 // sourceCmd moves the Postgres source to its replication slot's position
 // after a failover check stopped ingest (design D7).
 func sourceCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	const want = "want: source reset --to-slot"
-	var toSlot bool
+	const want = "want: source reset --to-slot (Postgres) | source reset --to-server (MySQL)"
+	var toSlot, toServer bool
 	cf, pos, err := parseClientFlags("source", args, stderr, func(fs *flag.FlagSet) {
-		fs.BoolVar(&toSlot, "to-slot", false, "continue from the replication slot's current position (created if missing), "+
+		fs.BoolVar(&toSlot, "to-slot", false, "Postgres: continue from the replication slot's current position (created if missing), "+
 			"accepting that changes between the stored position and the slot may be missing or repeated")
+		fs.BoolVar(&toServer, "to-server", false, "MySQL: continue with the transactions the server still has, "+
+			"accepting that changes it purged or lacks may be missing or repeated")
 	})
 	if err != nil {
 		return err
 	}
-	if len(pos) != 1 || pos[0] != "reset" || !toSlot {
+	if len(pos) != 1 || pos[0] != "reset" || toSlot == toServer {
 		return usageErr(want)
 	}
 	ctx, cancel := context.WithTimeout(ctx, cf.timeout)
@@ -374,11 +376,28 @@ func sourceCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	// Connecting to Postgres and maybe creating the slot takes longer than
 	// the usual call.
 	return onLeaderWithin(ctx, cf, max(cf.timeout, 2*time.Second), func(ctx context.Context, c pb.AdminServiceClient) error {
+		// The flag says what the operator accepts; check it fits the source
+		// before anything changes.
+		st, err := c.Status(ctx, &pb.StatusRequest{})
+		if err != nil {
+			return err
+		}
+		switch kind := st.GetSourceKind(); {
+		case kind == "mysql" && toSlot:
+			return usageErr("the source is MySQL: source reset --to-server")
+		case kind != "mysql" && toServer:
+			return usageErr("the source is Postgres: source reset --to-slot")
+		}
 		resp, err := c.ResetSource(ctx, &pb.ResetSourceRequest{})
 		if err != nil {
 			return err
 		}
 		r := resp.GetSourceReset()
+		if toServer {
+			fmt.Fprintf(stdout, "source reset (index %d): from GTIDs %q to %q\n", resp.GetIndex(), r.GetPreviousGtidSet(), r.GetGtidSet())
+			fmt.Fprintln(stdout, "sinks and subscribers receive a source_reset event; changes between the two positions may be missing or repeated")
+			return nil
+		}
 		fmt.Fprintf(stdout, "source reset (index %d): from %s (system %d, timeline %d) to %s (system %d, timeline %d)\n",
 			resp.GetIndex(), event.FormatLSN(r.GetPreviousLsn()), r.GetPreviousSystemId(), r.GetPreviousTimeline(),
 			event.FormatLSN(r.GetLsn()), r.GetSystemId(), r.GetTimeline())

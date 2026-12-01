@@ -108,6 +108,9 @@ type Reset struct {
 	SystemID         uint64 `json:"system_id,string"`
 	Timeline         uint32 `json:"timeline"`
 	Reason           string `json:"reason,omitempty"` // why ingest had stopped
+	// MySQL source (design D37): the GTID sets before and after the reset.
+	PreviousGTIDSet string `json:"previous_gtid_set,omitempty"`
+	GTIDSet         string `json:"gtid_set,omitempty"`
 }
 
 // Change is one row change. Its JSON form is the one the CLI, the webhook
@@ -372,7 +375,8 @@ func convert(ce *pb.ChangeEvent, schemas map[uint64]*pb.Schema) Change {
 	}
 	if r := j.Reset; r != nil {
 		ch.Reset = &Reset{PreviousLSN: r.PreviousLSN, PreviousSystemID: r.PreviousSystemID, PreviousTimeline: r.PreviousTimeline,
-			LSN: r.LSN, SystemID: r.SystemID, Timeline: r.Timeline, Reason: r.Reason}
+			LSN: r.LSN, SystemID: r.SystemID, Timeline: r.Timeline, Reason: r.Reason,
+			PreviousGTIDSet: r.PreviousGTIDSet, GTIDSet: r.GTIDSet}
 	}
 	return ch
 }

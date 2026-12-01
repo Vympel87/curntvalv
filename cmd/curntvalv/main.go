@@ -8,7 +8,7 @@
 //	curntvalv log [--from N] [--follow] [--addr ...]
 //	curntvalv subscribe [--table T]... [--from N] [--addr ...]
 //	curntvalv sink reset NAME --to earliest|latest|INDEX [--addr ...]
-//	curntvalv source reset --to-slot [--addr ...]
+//	curntvalv source reset --to-slot|--to-server [--addr ...]
 //	curntvalv backfill start|cancel TABLE... [--addr ...]
 //	curntvalv member add ID=HOST:PORT | remove ID | list [--addr ...]
 //	curntvalv subscription list | reset NAME --to ... | delete NAME [--addr ...]
@@ -84,7 +84,7 @@ const usage = `usage:
   curntvalv subscribe [--table NAME]... [--from N | --name NAME] [--addr HOST:PORT,...]
   curntvalv sink reset NAME --to earliest|latest|INDEX [--addr HOST:PORT,...]
   curntvalv sink skipped NAME [--addr HOST:PORT,...]  changes passed over (on_error=skip)
-  curntvalv source reset --to-slot [--addr HOST:PORT,...]   after a failover check stopped ingest
+  curntvalv source reset --to-slot|--to-server [--addr HOST:PORT,...]   after a failover check stopped ingest
   curntvalv backfill start TABLE... [--addr HOST:PORT,...]  copy existing rows into the log
   curntvalv backfill cancel TABLE... [--addr HOST:PORT,...]
   curntvalv member add ID=HOST:PORT [--addr HOST:PORT,...]  add a node started with --join

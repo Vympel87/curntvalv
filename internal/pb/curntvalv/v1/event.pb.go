@@ -784,9 +784,14 @@ type SourceReset struct {
 	SystemId uint64 `protobuf:"varint,5,opt,name=system_id,json=systemId,proto3" json:"system_id,omitempty"`
 	Timeline uint32 `protobuf:"varint,6,opt,name=timeline,proto3" json:"timeline,omitempty"`
 	// Why ingest had stopped, as reported by the source.
-	Reason        string `protobuf:"bytes,7,opt,name=reason,proto3" json:"reason,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Reason string `protobuf:"bytes,7,opt,name=reason,proto3" json:"reason,omitempty"`
+	// MySQL source (design D37): the stored GTID set before the reset, and
+	// the one ingest continues after. lsn and previous_lsn are then the
+	// cluster's transaction numbers.
+	PreviousGtidSet string `protobuf:"bytes,8,opt,name=previous_gtid_set,json=previousGtidSet,proto3" json:"previous_gtid_set,omitempty"`
+	GtidSet         string `protobuf:"bytes,9,opt,name=gtid_set,json=gtidSet,proto3" json:"gtid_set,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *SourceReset) Reset() {
@@ -864,6 +869,20 @@ func (x *SourceReset) GetTimeline() uint32 {
 func (x *SourceReset) GetReason() string {
 	if x != nil {
 		return x.Reason
+	}
+	return ""
+}
+
+func (x *SourceReset) GetPreviousGtidSet() string {
+	if x != nil {
+		return x.PreviousGtidSet
+	}
+	return ""
+}
+
+func (x *SourceReset) GetGtidSet() string {
+	if x != nil {
+		return x.GtidSet
 	}
 	return ""
 }
@@ -1422,7 +1441,7 @@ const file_curntvalv_v1_event_proto_rawDesc = "" +
 	"\x02op\x18\x02 \x01(\x0e2\x10.curntvalv.v1.OpR\x02op\x12)\n" +
 	"\x06before\x18\x03 \x01(\v2\x11.curntvalv.v1.RowR\x06before\x12'\n" +
 	"\x05after\x18\x04 \x01(\v2\x11.curntvalv.v1.RowR\x05after\x12<\n" +
-	"\fsource_reset\x18\x05 \x01(\v2\x19.curntvalv.v1.SourceResetR\vsourceReset\"\xee\x01\n" +
+	"\fsource_reset\x18\x05 \x01(\v2\x19.curntvalv.v1.SourceResetR\vsourceReset\"\xb5\x02\n" +
 	"\vSourceReset\x12!\n" +
 	"\fprevious_lsn\x18\x01 \x01(\x04R\vpreviousLsn\x12,\n" +
 	"\x12previous_system_id\x18\x02 \x01(\x04R\x10previousSystemId\x12+\n" +
@@ -1430,7 +1449,9 @@ const file_curntvalv_v1_event_proto_rawDesc = "" +
 	"\x03lsn\x18\x04 \x01(\x04R\x03lsn\x12\x1b\n" +
 	"\tsystem_id\x18\x05 \x01(\x04R\bsystemId\x12\x1a\n" +
 	"\btimeline\x18\x06 \x01(\rR\btimeline\x12\x16\n" +
-	"\x06reason\x18\a \x01(\tR\x06reason\"2\n" +
+	"\x06reason\x18\a \x01(\tR\x06reason\x12*\n" +
+	"\x11previous_gtid_set\x18\b \x01(\tR\x0fpreviousGtidSet\x12\x19\n" +
+	"\bgtid_set\x18\t \x01(\tR\agtidSet\"2\n" +
 	"\x03Row\x12+\n" +
 	"\x06values\x18\x01 \x03(\v2\x13.curntvalv.v1.ValueR\x06values\"H\n" +
 	"\x05Value\x12+\n" +

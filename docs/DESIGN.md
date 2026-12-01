@@ -1340,8 +1340,7 @@ writes the same TxBatch entries, and its values look like Postgres values.
 - **Several readers.** Unlike a Postgres slot, a binlog may have any
   number of readers, so no fencing is needed: an old leader that still
   reads can no longer commit (stale term) and stops within a poll.
-- **Not yet.** `source reset` (D7) answers "not supported by the MySQL
-  source yet"; MariaDB is refused. Backfill is D36.
+- **Not yet.** MariaDB is refused. Backfill is D36, source reset D37.
 - **Rolling upgrades.** Nodes of 1.0 do not know the MySQL fields and
   would apply MySQL batches as Postgres ones, so the MySQL source is used
   only once every node runs 1.1 (snapshot version 9 holds the GTID set
@@ -1415,6 +1414,37 @@ gives for free built differently.
   the backfill, whose replay must equal the table (it fails when the
   window logic is disabled). End to end, the leader is killed halfway
   through 40,000 rows: every row is backfilled exactly once.
+
+### D37. MySQL source reset
+
+When the stored position does not fit the server (ErrBinlogLost,
+ErrDiverged, ErrPartialLost), ingest stops and an operator decides, as for
+Postgres (D7): `curntvalv source reset --to-server`.
+
+- **Where it continues.** The new GTID set is the stored transactions the
+  server has, plus those it purged: `(stored ∩ gtid_executed) ∪
+  gtid_purged`. Only what is gone is skipped; every transaction the server
+  still has and the cluster has not stored is read, and stored
+  transactions the server lacks are forgotten (if it gets them later, they
+  are read again). Missing changes cannot be recovered, repeated ones a
+  consumer can absorb, so the reset prefers repeating. Pointed at an
+  unrelated server, this means its whole retained binlog: the event says
+  so, and `backfill start` is the way to rebuild a target instead.
+- **The event.** One TxBatch with an `OP_SOURCE_RESET` event and the new
+  set in `gtid_set`; its number is past the stored one. The state machine
+  replaces the position whatever it was, clearing a partial transaction.
+  `SourceReset` gains `previous_gtid_set` and `gtid_set` (`lsn` and
+  `previous_lsn` are the transaction numbers); sinks and subscribers get
+  `"op":"source_reset"` as for Postgres, also with a table filter.
+- **Guards.** Only on the leader whose source failed in the current term
+  for one of those three reasons; other failures (setup, protocol) need
+  their cause fixed. The CLI asks the leader's status first and refuses
+  `--to-slot` for MySQL and `--to-server` for Postgres, so a mistaken flag
+  changes nothing.
+- **Testing.** The new set for purged, missing and mixed cases (each
+  passing the session checks); with MySQL, a position from another server
+  stops ingest, the reset continues it, a row written afterwards arrives,
+  and a second reset is refused.
 
 ## 4. Data model
 

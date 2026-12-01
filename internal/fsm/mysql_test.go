@@ -163,3 +163,30 @@ func TestSnapshotKeepsMySQLPosition(t *testing.T) {
 		t.Fatalf("Postgres snapshot version %d, want 7", v)
 	}
 }
+
+func TestMySQLSourceReset(t *testing.T) {
+	f := New()
+	applyBatch(t, f, 1, myPos(1, myU1+":1-10"))
+	applyBatch(t, f, 2, myTx(2, myU1+":12", 0, false, 2)) // partial
+	set := myU1 + ":1-5," + myU2 + ":1-3"
+	reset := &pb.TxBatch{CommitLsn: 3, EndLsn: 3, Final: true, GtidSet: &set, Events: []*pb.Event{{Op: pb.Op_OP_SOURCE_RESET,
+		SourceReset: &pb.SourceReset{PreviousGtidSet: myU1 + ":1-10", GtidSet: set}}}}
+	applyBatch(t, f, 3, reset)
+	want := SourceState{MySQL: true, CommitLSN: 3, EndLSN: 3, GTIDSet: set}
+	if got := f.Source(); got != want {
+		t.Fatalf("after reset %+v, want %+v", got, want)
+	}
+	if f.LastChange() != 3 {
+		t.Fatalf("last change %d", f.LastChange())
+	}
+	// Transactions the set lost are taken again.
+	applyBatch(t, f, 4, myTx(4, myU1+":6", 0, true, 1))
+	if got := f.Source(); got.Anomalies != 0 || got.GTIDSet != myU1+":1-6,"+myU2+":1-3" {
+		t.Fatalf("after reset and a transaction: %+v", got)
+	}
+	bad := "nonsense"
+	applyBatch(t, f, 5, &pb.TxBatch{CommitLsn: 5, Final: true, GtidSet: &bad, Events: reset.Events})
+	if got := f.Source(); got.Anomalies != 1 {
+		t.Fatalf("bad reset applied: %+v", got)
+	}
+}

@@ -16,7 +16,9 @@ change.index uint64
 change.lsn string
 change.op string
 change.reset *event.ResetJSON omitempty
+change.reset.gtid_set string omitempty
 change.reset.lsn string
+change.reset.previous_gtid_set string omitempty
 change.reset.previous_lsn string
 change.reset.previous_system_id uint64 string
 change.reset.previous_timeline uint32

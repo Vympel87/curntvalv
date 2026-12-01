@@ -172,6 +172,21 @@ func (f *FSM) storeEvents(index uint64, tb *pb.TxBatch) {
 // must contain the stored one.
 func (f *FSM) applyMySQLBatch(index uint64, tb *pb.TxBatch) {
 	s := &f.src
+	if r := SourceReset(tb); r != nil && tb.GtidSet != nil {
+		// An operator's reset (design D37) replaces the position whatever
+		// it was, like a Postgres one.
+		set, err := gtid.Parse(tb.GetGtidSet())
+		if err != nil || s.SystemID != 0 {
+			s.Anomalies++
+			return
+		}
+		f.gtids = set
+		s.MySQL, s.GTIDSet = true, set.String()
+		s.CommitLSN, s.EndLSN = tb.GetCommitLsn(), tb.GetEndLsn()
+		s.PartialLSN, s.PartialNextSeq, s.PartialGTID = 0, 0, ""
+		f.lastChange = index
+		return
+	}
 	ok := s.SystemID == 0 // never on a Postgres position
 	var g gtid.GTID
 	switch {

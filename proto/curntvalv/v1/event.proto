@@ -141,6 +141,11 @@ message SourceReset {
   uint32 timeline = 6;
   // Why ingest had stopped, as reported by the source.
   string reason = 7;
+  // MySQL source (design D37): the stored GTID set before the reset, and
+  // the one ingest continues after. lsn and previous_lsn are then the
+  // cluster's transaction numbers.
+  string previous_gtid_set = 8;
+  string gtid_set = 9;
 }
 
 message Row {

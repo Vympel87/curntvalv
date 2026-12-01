@@ -467,4 +467,47 @@ func TestSessionChecksPosition(t *testing.T) {
 	if _, msg := src.Health(); !strings.Contains(msg, ErrDiverged.Error()) {
 		t.Fatalf("error %q", msg)
 	}
+
+	// A source reset (design D37) forgets what the server lacks and goes on.
+	idx, r, err := src.Reset(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx == 0 || r.GetPreviousGtidSet() != other || r.GetGtidSet() != "" || !strings.Contains(r.GetReason(), "lacks") {
+		t.Fatalf("reset %v", r)
+	}
+	if _, _, err := src.Reset(context.Background()); !errors.Is(err, ErrNotFailed) {
+		t.Fatalf("second reset: %v", err)
+	}
+	// The new position is empty: the server's transactions are read from
+	// its first binlog; this test's own row arrives.
+	waitFor(t, "running", 10*time.Second, func() bool { h, _ := src.Health(); return h == "running" })
+	e.exec("INSERT INTO " + e.db + ".orders VALUES (7, 'after reset')")
+	waitFor(t, "row after the reset", 30*time.Second, func() bool {
+		for _, ev := range n.events() {
+			if ev.table == "orders" && len(ev.values) == 2 && ev.values[1] == "after reset" {
+				return true
+			}
+		}
+		return false
+	})
+	var resets int
+	for _, le := range n.loggedAll() {
+		if le.GetOp() == pb.Op_OP_SOURCE_RESET {
+			resets++
+		}
+	}
+	if pos := n.fsm.Source(); resets != 1 || pos.Anomalies != 0 || !pos.MySQL {
+		t.Fatalf("%d resets, position %+v", resets, pos)
+	}
+}
+
+func TestResetNeedsAFailedSource(t *testing.T) {
+	e := newMyEnv(t)
+	n := startNode(t, t.TempDir())
+	src, _ := runSource(t, e.config(Limits{}), n)
+	waitStarted(t, n)
+	if _, _, err := src.Reset(context.Background()); !errors.Is(err, ErrNotFailed) {
+		t.Fatalf("reset of a running source: %v", err)
+	}
 }

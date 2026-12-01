@@ -17,7 +17,9 @@ webhook.events[].index uint64
 webhook.events[].lsn string
 webhook.events[].op string
 webhook.events[].reset *event.ResetJSON omitempty
+webhook.events[].reset.gtid_set string omitempty
 webhook.events[].reset.lsn string
+webhook.events[].reset.previous_gtid_set string omitempty
 webhook.events[].reset.previous_lsn string
 webhook.events[].reset.previous_system_id uint64 string
 webhook.events[].reset.previous_timeline uint32
