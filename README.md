@@ -656,7 +656,7 @@ make test-mariadb # the MySQL source's tests against MariaDB 11.4 (in Docker)
 make test-ch # the same, plus the ClickHouse tests (starts ClickHouse in Docker)
 make test-sinks # the same, plus NATS, Redis, Meilisearch and Kafka (in Docker)
 make test-ext # with all of them
-make test-upgrade # rolling and stopped upgrades from every supported release (UPGRADE_FROM=v1.0.0 for one)
+make test-upgrade # rolling and stopped upgrades from every supported release (UPGRADE_FROM=v1.1.0 for one)
 make chaos   # random faults against a real cluster and Postgres (CHAOS_TIME=2m, CHAOS_SEED=N)
 make bench   # Go benchmarks and a 3-node cluster against Postgres (docs/BENCHMARKS.md)
 make baseline # record new public surface in compat/ (design D34)

@@ -6,7 +6,10 @@ All notable changes are listed here. The format follows
 break compatibility; from 1.0 on, the promise in README "Compatibility"
 (design D34) holds for every 1.x release.
 
-## [Unreleased]
+## [1.2.0]
+
+MariaDB through the MySQL source. Nothing changes for Postgres or MySQL
+clusters.
 
 ### Added
 
@@ -19,6 +22,15 @@ break compatibility; from 1.0 on, the promise in README "Compatibility"
   backfilled.
 - `make test-mariadb` (MariaDB 11.4 in Docker); CI runs the MySQL source's
   tests against MariaDB too.
+- `make test-upgrade` and CI also upgrade from 1.1.0 (rolling and
+  stopped).
+
+### Upgrading from 1.1
+
+- One node at a time, as usual; Postgres and MySQL clusters need nothing
+  else.
+- Point `--mysql-url` at MariaDB only once every node runs 1.2: 1.1 nodes
+  cannot read MariaDB positions and would skip its transactions.
 
 ## [1.1.0]
 
@@ -428,6 +440,7 @@ First release. Early development: not ready for production.
 - No Postgres failover handling yet (design D7), no initial table
   snapshot, static membership.
 
+[1.2.0]: https://github.com/Vympel87/curntvalv/releases/tag/v1.2.0
 [1.1.0]: https://github.com/Vympel87/curntvalv/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Vympel87/curntvalv/releases/tag/v1.0.0
 [0.10.0]: https://github.com/Vympel87/curntvalv/releases/tag/v0.10.0

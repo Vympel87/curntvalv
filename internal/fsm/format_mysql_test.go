@@ -67,14 +67,14 @@ func describeMySQL(f *FSM) []string {
 	return out
 }
 
-func writeMySQLFixture(t *testing.T) {
+func writeMySQLFixture(t *testing.T, dir string, entries []*pb.TxBatch) {
 	t.Helper()
-	if err := os.MkdirAll(fixtureDirV11, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	f := New()
 	var log []byte
-	for i, tb := range mysqlEntries() {
+	for i, tb := range entries {
 		data, err := EncodeTxBatch(tb)
 		if err != nil {
 			t.Fatal(err)
@@ -98,34 +98,40 @@ func writeMySQLFixture(t *testing.T) {
 		"expect.txt":          []byte(strings.Join(describeMySQL(f), "\n") + "\n"),
 	}
 	for name, b := range files {
-		if err := os.WriteFile(filepath.Join(fixtureDirV11, name), b, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 }
 
-func checkExpectV11(t *testing.T, what string, got []string) {
+func checkExpectMySQL(t *testing.T, dir, release, what string, got []string) {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(fixtureDirV11, "expect.txt"))
+	data, err := os.ReadFile(filepath.Join(dir, "expect.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := strings.Split(strings.TrimSpace(string(data)), "\n")
 	if gone, _ := compat.Diff(want, got); len(gone) > 0 {
-		t.Errorf("%s: state differs from what 1.1 recorded (design D34):\n  missing %s\n  got %s",
-			what, strings.Join(gone, "\n  missing "), strings.Join(got, "\n  got "))
+		t.Errorf("%s: state differs from what %s recorded (design D34):\n  missing %s\n  got %s",
+			what, release, strings.Join(gone, "\n  missing "), strings.Join(got, "\n  got "))
 	}
 }
 
 func TestFormatFixturesMySQL(t *testing.T) {
-	if _, err := os.Stat(filepath.Join(fixtureDirV11, "expect.txt")); os.IsNotExist(err) {
+	testMySQLFixture(t, fixtureDirV11, "1.1", mysqlEntries())
+}
+
+// testMySQLFixture writes the fixture in dir once and then checks that its
+// log replays, and its snapshot restores, to the recorded state.
+func testMySQLFixture(t *testing.T, dir, release string, entries []*pb.TxBatch) {
+	if _, err := os.Stat(filepath.Join(dir, "expect.txt")); os.IsNotExist(err) {
 		if !compat.Updating() {
-			t.Fatalf("%s is missing; write it once with `make baseline`", fixtureDirV11)
+			t.Fatalf("%s is missing; write it once with `make baseline`", dir)
 		}
-		writeMySQLFixture(t)
+		writeMySQLFixture(t, dir, entries)
 	}
 	t.Run("log", func(t *testing.T) {
-		b, err := os.ReadFile(filepath.Join(fixtureDirV11, "mysql-entries.bin"))
+		b, err := os.ReadFile(filepath.Join(dir, "mysql-entries.bin"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -140,10 +146,10 @@ func TestFormatFixturesMySQL(t *testing.T) {
 			}
 			b = b[k+int(n):]
 		}
-		checkExpectV11(t, "log replayed", describeMySQL(f))
+		checkExpectMySQL(t, dir, release, "log replayed", describeMySQL(f))
 	})
 	t.Run("snapshot v9", func(t *testing.T) {
-		b, err := os.ReadFile(filepath.Join(fixtureDirV11, "fsm-snapshot-v9.bin"))
+		b, err := os.ReadFile(filepath.Join(dir, "fsm-snapshot-v9.bin"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -151,6 +157,6 @@ func TestFormatFixturesMySQL(t *testing.T) {
 		if err := f.Restore(b); err != nil {
 			t.Fatal(err)
 		}
-		checkExpectV11(t, "snapshot restored", describeMySQL(f))
+		checkExpectMySQL(t, dir, release, "snapshot restored", describeMySQL(f))
 	})
 }
