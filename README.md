@@ -61,7 +61,7 @@ curntValv aims for the first set of features with the operating cost of the seco
 
 | Area | |
 |---|---|
-| Capture | Postgres 14+ logical replication, MySQL 8.0+ or MariaDB 10.5+ binlog (GTIDs); each change stored once, also across leader changes; failover checks; backfill of existing rows; schema change events |
+| Capture | Postgres 14+ logical replication, MySQL 8.0+ or MariaDB 10.5+ binlog (GTIDs), SQL Server change data capture; each change stored once, also across leader changes; failover checks; backfill of existing rows; schema change events |
 | Log | Replicated with Raft (3 or 5 nodes); snapshots; retention by age and size; replay from any retained position; nodes added and removed at runtime |
 | Sinks | ClickHouse (changelog or typed mirror tables), webhooks, Kafka (transactions, tombstones), NATS JetStream, Redis Streams, Meilisearch, S3 archive |
 | Per sink | Table, operation and row filters; column selection, masks, keyed hashes, renames; whole transactions; batching and rate limits; poison change handling |
@@ -592,6 +592,52 @@ GRANT INSERT, UPDATE ON shop.curntvalv_watermark TO 'curntvalv'@'%';
 curntvalv backfill start orders crm.customers   # db.table, or a table of the URL's database
 ```
 
+## SQL Server
+
+A cluster can read SQL Server instead (design D39), through its change
+data capture: SQL Server Agent's capture job copies changes of the
+enabled tables into change tables, which curntValv reads. Enable it per
+database and per table:
+
+```sql
+USE shop;
+EXEC sys.sp_cdc_enable_db;
+EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'orders', @role_name = NULL;
+CREATE LOGIN curntvalv WITH PASSWORD = '...';
+CREATE USER curntvalv FOR LOGIN curntvalv;
+GRANT SELECT ON dbo.orders TO curntvalv;   -- SELECT on the captured tables is all it needs
+```
+
+```bash
+curntvalv server ... --mssql-url 'sqlserver://curntvalv:...@db:1433?database=shop'   # every enabled table
+curntvalv server ... --mssql-url '...' --mssql-tables 'dbo.orders,sales.*'           # or patterns
+```
+
+SQL Server Agent must run (`MSSQL_AGENT_ENABLED=true` in Docker); without
+it nothing reaches the change tables. Values are written as their Postgres
+counterparts (`bit` as boolean, `datetime2` as timestamp,
+`datetimeoffset` as timestamptz, `uniqueidentifier` as uuid, `money` as
+numeric, binaries as bytea, ...); temporal values keep microseconds.
+`gtid` of a change is its transaction's commit LSN
+(`0x0000002A000001000003`), and the cluster stores the LSN up to which it
+has read, so a new leader continues exactly there.
+
+Limits for now:
+
+- A capture instance keeps the columns it was created with. After an
+  `ALTER TABLE`, create a second instance
+  (`sys.sp_cdc_enable_table ... @capture_instance = N'dbo_orders_v2'`) and
+  drop the old one once curntValv has passed it: the source switches by
+  itself, losing and repeating nothing.
+- The CDC cleanup job deletes changes after 3 days by default. If the
+  cluster was stopped longer and changes it had not read are gone, ingest
+  stops with the reason; raise the retention
+  (`sys.sp_cdc_change_job @job_type = N'cleanup', @retention = MINUTES`)
+  if that can happen.
+- No backfill and no `source reset` for SQL Server yet.
+- Commit times come from `cdc.lsn_time_mapping` (3 ms precision, server
+  time zone turned into UTC with its current offset).
+
 ## Dashboard and metrics
 
 Every node serves HTTP on `--http-listen` (default `127.0.0.1:8080`; an
@@ -624,7 +670,7 @@ changes nothing (it only reads `/api/status` and `/api/events`).
   its newest snapshot covers. A follower whose Applied stays behind the
   leader's is slow or cut off.
 - **Pipeline**, as the leader sees it (`no leader` without one):
-  - **Source**: Postgres, MySQL or MariaDB, with its state: `running`,
+  - **Source**: Postgres, MySQL, MariaDB or SQL Server, with its state: `running`,
     `retrying` (with the last error below), `failed` (needs an operator,
     see `source reset`) or `resetting`.
   - **Retention**: the limits (`keep everything` without), the log size on
@@ -692,6 +738,7 @@ make build   # builds ./bin/curntvalv
 make test-pg # the same, plus the Postgres tests (starts Postgres in Docker)
 make test-mysql # the same, plus the MySQL tests (starts MySQL 8.4 in Docker)
 make test-mariadb # the MySQL source's tests against MariaDB 11.4 (in Docker)
+make test-mssql # the SQL Server source's tests against SQL Server 2022 (in Docker)
 make test-ch # the same, plus the ClickHouse tests (starts ClickHouse in Docker)
 make test-sinks # the same, plus NATS, Redis, Meilisearch and Kafka (in Docker)
 make test-ext # with all of them

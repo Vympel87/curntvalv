@@ -1341,7 +1341,7 @@ writes the same TxBatch entries, and its values look like Postgres values.
 - **Several readers.** Unlike a Postgres slot, a binlog may have any
   number of readers, so no fencing is needed: an old leader that still
   reads can no longer commit (stale term) and stops within a poll.
-- **See also.** Backfill is D36, source reset D37, MariaDB D38.
+- **See also.** Backfill is D36, source reset D37, MariaDB D38, SQL Server D39.
 - **Rolling upgrades.** Nodes of 1.0 do not know the MySQL fields and
   would apply MySQL batches as Postgres ones, so the MySQL source is used
   only once every node runs 1.1 (snapshot version 9 holds the GTID set
@@ -1496,6 +1496,99 @@ D37 holds, with MariaDB's own GTIDs.
   mirror) against MariaDB; CI runs them too. Unit tests cover the
   position types, the checks and reset for both flavors, and MariaDB
   events in the decoder.
+
+### D39. SQL Server source
+
+A cluster may read SQL Server instead (`--mssql-url
+sqlserver://USER:PASSWORD@HOST:1433?database=DB`), through SQL Server's
+own change data capture (CDC): the capture job, run by SQL Server Agent,
+copies changes of enabled tables from the transaction log into change
+tables, and the source reads those. Reading the log directly is not
+documented, so this is the supported way. The log, sinks and subscribers
+do not change, as for MySQL (D35). Stage 1 is streaming; backfill and
+source reset follow (`backfill` and `source reset` say so until then).
+
+- **Server setup.** CDC on for the database (`sys.sp_cdc_enable_db`) and a
+  capture instance per table (`sys.sp_cdc_enable_table`), SQL Server
+  Agent running. The login needs `SELECT` on the captured tables and, if
+  the instance has a gating role, membership in it; nothing else (tested
+  with SQL Server 2022). The source checks that CDC is on at every
+  session.
+- **Reading.** Every poll (`PollInterval`, 500ms) reads
+  `sys.fn_cdc_get_max_lsn()`, the LSN up to which the change tables are
+  complete, then lists the capture instances
+  (`sys.sp_cdc_help_change_data_capture`, which needs no more rights) and
+  reads each captured table's changes after the position up to that LSN
+  with `cdc.fn_cdc_get_all_changes_<instance>(from, to, 'all update old')`
+  ordered by `__$start_lsn, __$seqval, __$operation`. The cursors are
+  merged in that order, so transactions over several tables keep the
+  order SQL Server wrote them in. Rows with one `__$start_lsn` (the
+  transaction's commit LSN) are one transaction; operation 3 and 4 with
+  one `__$seqval` are the old and new row of an update. The instances are
+  listed after the max LSN is read: an instance created later has only
+  changes after it.
+- **Position.** An LSN is 10 bytes that compare as bytes, written as SQL
+  Server prints binary(10) (`0x0000002A000001000003`). `internal/gtid`
+  holds it as a third flavor of `Pos` (a `0x` prefix tells it apart), so
+  the state machine, the snapshot and the checks of D35 serve unchanged:
+  `gtid` of a batch is the transaction's commit LSN, `gtid_set` of a
+  position-only batch the LSN up to which everything is read, and
+  `commit_lsn` the cluster's counter. A transaction is stored once because
+  its LSN must be after the stored one; a split transaction resumes
+  through `PartialGTID` and `first_seq` as for MySQL. No new fields, no
+  new snapshot version. A new cluster starts at the max LSN, stored before
+  anything is read; while the capture job has recorded nothing yet (a
+  database just enabled, or SQL Server Agent stopped) it waits at the
+  poll interval, reporting `retrying`. The max LSN only moves with transactions that touch
+  a table with a capture instance; when it moves past what the source
+  captures (instances excluded by `--mssql-tables`), a position-only batch
+  stores that at most every `StatusInterval` (10s).
+- **Lost changes.** The CDC cleanup job deletes change rows older than
+  its retention (3 days by default) and moves the instance's low end
+  (`sys.fn_cdc_get_min_lsn`). If an instance starts after the position,
+  either it is new (created after the position's commit time, from
+  `sys.fn_cdc_map_lsn_to_time`; it is then read from its start) or the
+  cleanup removed changes the cluster has not read: ErrChangesLost, which
+  stops ingest. A stored position after the max LSN (another database, a
+  restored backup) is ErrDiverged.
+- **Definition changes.** A capture instance keeps the columns it was
+  created with. To follow an `ALTER TABLE`, an operator creates a second
+  instance and later drops the first (SQL Server allows two per table).
+  For each table the source reads the newest instance that already
+  covers the position, else the oldest, so it switches once the position
+  passes the new instance's start, without losing or repeating a change.
+  The schema comes from the change function's result columns
+  (`database/sql` column types) and the instance's key columns; a new
+  instance with other columns is a new schema (D31 announces it).
+- **Types.** As for MySQL, values are written as their Postgres
+  counterparts: bit as boolean, tinyint and smallint as int2, int as int4,
+  bigint as int8, decimal, numeric, money and smallmoney as numeric(p,s),
+  real and float as float4 and float8, date, time as time, datetime,
+  datetime2 and smalldatetime as timestamp, datetimeoffset as timestamptz
+  (in UTC), uniqueidentifier as uuid (in the usual byte order), the
+  character types and xml as text, everything else (binary, varbinary,
+  image, rowversion, the CLR types) as bytea. Temporal values keep
+  microseconds: datetime2's seventh digit is dropped. `source_type` keeps
+  the SQL Server type (`nvarchar(100)`, `decimal(10,3)`).
+- **Commit time.** `cdc.lsn_time_mapping` has the commit time in the
+  server's time zone with datetime precision (3 ms); the source subtracts
+  the server's current offset from UTC. A change of daylight saving time
+  shifts the times of the transactions read across it.
+- **Several readers.** Change tables may be read by anyone, so no fencing
+  is needed: an old leader can no longer commit (stale term).
+- **Library.** github.com/microsoft/go-mssqldb, the driver Microsoft
+  maintains, through `database/sql`.
+- **Rolling upgrades.** Nodes of 1.2 cannot parse SQL Server positions
+  and would skip its batches as anomalies, so `--mssql-url` is used only
+  once every node runs 1.3.
+- **Testing.** `make test-mssql` (SQL Server 2022 in Docker, amd64; on
+  arm64 emulated) runs the source's tests: types, a transaction over two
+  tables split into batches, resuming a partly stored transaction,
+  restarts under a writer without loss or duplicates, a table enabled
+  while running and a definition change through a second instance, the
+  cleanup removing unread changes, a login with only `SELECT`; and the
+  end-to-end tests: leader kills under a writer (log and subscriber have
+  every row once, in order) and a ClickHouse mirror. CI runs them.
 
 ## 4. Data model
 

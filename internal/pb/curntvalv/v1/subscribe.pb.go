@@ -447,8 +447,10 @@ type ChangeEvent struct {
 	// With transactions: how many changes of this transaction the stream
 	// sends. 0 for a change that stands alone (design D30).
 	TxChanges uint32 `protobuf:"varint,8,opt,name=tx_changes,json=txChanges,proto3" json:"tx_changes,omitempty"`
-	// MySQL source (design D35): the transaction's GTID, "uuid:number".
-	// commit_lsn is then a number the cluster gives each transaction.
+	// MySQL source (design D35): the transaction's GTID, "uuid:number"
+	// (MariaDB, D38: "domain-server-seq"; SQL Server, D39: the commit LSN,
+	// "0x" and 20 hex digits). commit_lsn is then a number the cluster
+	// gives each transaction.
 	Gtid          string `protobuf:"bytes,9,opt,name=gtid,proto3" json:"gtid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

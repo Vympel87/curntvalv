@@ -68,6 +68,7 @@ jobs:
       CURNTVALV_TEST_CH_URL: http://default:curntvalv@localhost:8123
       CURNTVALV_TEST_PG_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
       CURNTVALV_TEST_MYSQL_URL: mysql://root:curntvalv@127.0.0.1:3306/
+      CURNTVALV_TEST_MSSQL_URL: sqlserver://sa:Curntvalv-1@127.0.0.1:1433?database=master&encrypt=disable
     steps:
       - name: Enable logical replication in the Postgres service
         run: |
@@ -93,6 +94,13 @@ jobs:
           docker run -d --name mariadb -p 3307:3306 -e MARIADB_ROOT_PASSWORD=curntvalv mariadb:11.4 \
             --log-bin --server-id=1 --binlog-format=ROW --binlog-row-metadata=FULL --gtid-strict-mode=ON
           until docker exec mariadb mariadb -uroot -pcurntvalv -h127.0.0.1 -e 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
+      # SQL Server 2022 with SQL Server Agent, which runs the change data
+      # capture jobs (design D39).
+      - name: Start SQL Server
+        run: |
+          docker run -d --name mssql -p 1433:1433 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=Curntvalv-1 \
+            -e MSSQL_AGENT_ENABLED=true -e MSSQL_PID=Developer mcr.microsoft.com/mssql/server:2022-latest
+          until docker exec mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Curntvalv-1 -Q 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
       - uses: actions/checkout@v4
       # An S3-compatible store that checks signatures, with a test bucket.
       - name: Start SeaweedFS S3

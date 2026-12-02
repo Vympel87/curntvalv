@@ -24,6 +24,7 @@ command version
 env CURNTVALV_ADDR
 env CURNTVALV_AUTH_TOKEN
 env CURNTVALV_CONFIG
+env CURNTVALV_MSSQL_URL
 env CURNTVALV_MYSQL_URL
 env CURNTVALV_PG_URL
 env CURNTVALV_TLS_CA
@@ -68,6 +69,8 @@ flag server --http-listen string
 flag server --id uint
 flag server --listen string
 flag server --log-level string
+flag server --mssql-tables string
+flag server --mssql-url string
 flag server --mysql-server-id uint
 flag server --mysql-tables string
 flag server --mysql-url string

@@ -46,6 +46,7 @@ import (
 	"github.com/Vympel87/curntvalv/internal/security"
 	"github.com/Vympel87/curntvalv/internal/server"
 	"github.com/Vympel87/curntvalv/internal/sink"
+	mssqlsource "github.com/Vympel87/curntvalv/internal/source/mssql"
 	mysqlsource "github.com/Vympel87/curntvalv/internal/source/mysql"
 	pgsource "github.com/Vympel87/curntvalv/internal/source/pg"
 	"github.com/Vympel87/curntvalv/internal/transport"
@@ -245,6 +246,7 @@ type serverConfig struct {
 	logLevel slog.Level
 	pg       pgsource.Config    // pg.URL empty: no Postgres source
 	mysql    mysqlsource.Config // mysql.URL empty: no MySQL source
+	mssql    mssqlsource.Config // mssql.URL empty: no SQL Server source
 	sinks    []sinkSpec
 	// retention without Block; the block sinks come from sinks.
 	retention    retention.Config
@@ -287,6 +289,8 @@ func parseServerFlags(args []string, stderr io.Writer, getenv func(string) strin
 	mysqlTables := fs.String("mysql-tables", "", "tables the MySQL source captures, DB.TABLE patterns with *, comma-separated (default: every table of the URL's database)")
 	mysqlWatermark := fs.String("mysql-watermark-table", "", "DB.TABLE MySQL backfills write their watermarks to, created if missing (default: curntvalv_watermark in the URL's database)")
 	mysqlServerID := fs.Uint("mysql-server-id", mysqlsource.DefaultServerID, "replica server_id the MySQL source reads the binlog with; unlike any real replica's")
+	mssqlURL := fs.String("mssql-url", getenv("CURNTVALV_MSSQL_URL"), "SQL Server URL to capture changes from instead, sqlserver://USER:PASSWORD@HOST:PORT?database=DB\n(env CURNTVALV_MSSQL_URL; reads the change data capture tables; design D39)")
+	mssqlTables := fs.String("mssql-tables", "", "tables the SQL Server source captures, SCHEMA.TABLE patterns with *, comma-separated (default: every table with a capture instance)")
 	backfillInitial := fs.Bool("backfill-initial", false, "when the cluster starts from nothing, also copy the existing rows of every published table with a primary key into the log")
 	tlsCert := fs.String("tls-cert", "", "this node's TLS certificate (PEM); with --tls-key and --tls-ca enables TLS, mutual between nodes")
 	tlsKey := fs.String("tls-key", "", "key of --tls-cert (PEM)")
@@ -352,6 +356,7 @@ func parseServerFlags(args []string, stderr io.Writer, getenv func(string) strin
 		pg:       pgsource.Config{URL: *pgURL, Slot: *pgSlot, Publication: *pgPub, BackfillInitial: *backfillInitial},
 		mysql: mysqlsource.Config{URL: *mysqlURL, ServerID: uint32(*mysqlServerID), WatermarkTable: *mysqlWatermark,
 			BackfillInitial: *backfillInitial},
+		mssql:      mssqlsource.Config{URL: *mssqlURL},
 		httpListen: *httpListen,
 		tlsCert:    *tlsCert,
 		tlsKey:     *tlsKey,
@@ -377,6 +382,24 @@ func parseServerFlags(args []string, stderr io.Writer, getenv func(string) strin
 		}
 	} else if *mysqlTables != "" || *mysqlWatermark != "" {
 		return serverConfig{}, usageErr("--mysql-tables and --mysql-watermark-table need --mysql-url")
+	}
+	if *mssqlURL != "" {
+		switch {
+		case *pgURL != "" || *mysqlURL != "":
+			return serverConfig{}, usageErr("--mssql-url with --pg-url or --mysql-url: a cluster reads one source")
+		case *backfillInitial:
+			return serverConfig{}, usageErr("--backfill-initial: the SQL Server source has no backfill yet")
+		}
+		for t := range strings.SplitSeq(*mssqlTables, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				cfg.mssql.Tables = append(cfg.mssql.Tables, t)
+			}
+		}
+		if _, err := mssqlsource.New(cfg.mssql, nil, nil); err != nil {
+			return serverConfig{}, usageErr("--mssql-url: %v", err)
+		}
+	} else if *mssqlTables != "" {
+		return serverConfig{}, usageErr("--mssql-tables needs --mssql-url")
 	}
 	if n := countSet(*tlsCert, *tlsKey, *tlsCA); n != 0 && n != 3 {
 		return serverConfig{}, usageErr("--tls-cert, --tls-key and --tls-ca go together")
@@ -525,6 +548,14 @@ func runServer(ctx context.Context, cfg serverConfig, logger *slog.Logger) error
 			return err
 		}
 		src = mysqlSource{s}
+	case cfg.mssql.URL != "":
+		msCfg := cfg.mssql
+		msCfg.Logger = logger
+		s, err := mssqlsource.New(msCfg, node, meta)
+		if err != nil {
+			return err
+		}
+		src = mssqlSource{s}
 	}
 	reader := event.NewReader(node, meta)
 	var runners []*sink.Runner

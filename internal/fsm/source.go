@@ -235,14 +235,7 @@ func (f *FSM) applyMySQLBatch(index uint64, tb *pb.TxBatch) {
 }
 
 // canonicalGTID returns a valid GTID in its canonical form.
-func canonicalGTID(g string) string {
-	if gtid.FlavorOf(g) == gtid.MySQL {
-		x, _ := gtid.ParseGTID(g)
-		return x.String()
-	}
-	x, _ := gtid.ParseMariaGTID(g)
-	return x.String()
-}
+func canonicalGTID(g string) string { return gtid.Canonical(g) }
 
 // Source returns the current ingest position.
 func (f *FSM) Source() SourceState {

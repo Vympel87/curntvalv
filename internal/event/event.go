@@ -30,7 +30,8 @@ type Change struct {
 	// D30): how many changes of this transaction the sink receives, all in
 	// one delivery. 0 means unknown.
 	TxChanges uint32
-	// GTID is the transaction's MySQL GTID (design D35), "" for Postgres.
+	// GTID is the transaction's MySQL or MariaDB GTID (design D35, D38) or
+	// SQL Server commit LSN (D39), "" for Postgres.
 	GTID string
 }
 
@@ -109,8 +110,9 @@ type JSON struct {
 	// TxChanges is how many changes of the transaction this sink receives,
 	// when it delivers whole transactions (design D30).
 	TxChanges uint32 `json:"tx_changes,omitempty"`
-	// GTID is the MySQL transaction (design D35); lsn then shows the
-	// number the cluster gave the transaction.
+	// GTID is the MySQL or MariaDB transaction (design D35, D38), or the
+	// commit LSN of a SQL Server one (D39); lsn then shows the number the
+	// cluster gave the transaction.
 	GTID string `json:"gtid,omitempty"`
 	// Columns is the new table definition of op schema (design D31).
 	Columns []ColumnJSON `json:"columns,omitempty"`

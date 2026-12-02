@@ -136,6 +136,50 @@ need one.
 **DDL** needs no action: a changed table brings a new schema, and
 schema change events (`schema_changes=true`) announce it.
 
+## SQL Server
+
+SQL Server with change data capture, set up as in the README section "SQL
+Server" (CDC on for the database and each table, SQL Server Agent
+running, a login with `SELECT` on the captured tables).
+
+**The capture job must run.** Without SQL Server Agent, or with the
+capture job stopped, nothing reaches the change tables and curntValv sees
+no changes, without an error. Check `msdb.dbo.cdc_jobs` and the job's
+history, or `sys.dm_cdc_errors`, when changes stop arriving.
+
+**Cleanup retention is the buffer.** The cleanup job deletes change rows
+after `retention` minutes (default 4320, 3 days) whether curntValv read
+them or not. If the cluster is down or ingest stopped for longer, the
+source stops with "no longer have changes" (ErrChangesLost). Keep the
+retention well above the longest outage you plan for:
+
+```sql
+EXEC sys.sp_cdc_change_job @job_type = N'cleanup', @retention = 10080;  -- 7 days
+```
+
+The change tables live in the database (filegroup of the capture
+instance); size them for that much change volume.
+
+**DDL.** A capture instance has the columns it was created with: a
+column added later is not captured, a dropped one arrives as NULL. To
+capture a new definition, create a second instance and drop the first
+once `curntvalv status` shows ingest past the moment you created it:
+
+```sql
+EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'orders',
+     @role_name = NULL, @capture_instance = N'dbo_orders_v2';
+-- later
+EXEC sys.sp_cdc_disable_table @source_schema = N'dbo', @source_name = N'orders',
+     @capture_instance = N'dbo_orders';
+```
+
+**Failover.** LSNs belong to one database. After an Always On failover
+the database (and its CDC tables) is the same, so ingest continues once
+the capture job runs on the new primary (create the CDC jobs there, as
+the SQL Server documentation describes); a
+restored backup or another database stops ingest with ErrDiverged, and
+there is no source reset for SQL Server yet: start a new cluster.
+
 ## Monitoring
 
 For a look by hand, open the dashboard of any node (`--http-listen`); the

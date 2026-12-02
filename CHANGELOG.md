@@ -6,6 +6,31 @@ All notable changes are listed here. The format follows
 break compatibility; from 1.0 on, the promise in README "Compatibility"
 (design D34) holds for every 1.x release.
 
+## [Unreleased]
+
+### Added
+
+- A SQL Server source (design D39): `--mssql-url
+  sqlserver://USER:PASSWORD@HOST:1433?database=DB` (env
+  `CURNTVALV_MSSQL_URL`) and `--mssql-tables` patterns. It reads the
+  change data capture tables (CDC on for the database and tables, SQL
+  Server Agent running); a login with `SELECT` on the captured tables is
+  enough. The cluster stores the LSN it has read, so leader changes lose
+  and repeat nothing; changes removed by the CDC cleanup before they were
+  read stop ingest with the reason. Transactions over several tables keep
+  their order; a table's definition change through a second capture
+  instance is followed without loss. SQL Server types are written as
+  their Postgres counterparts. `gtid` of a change is its commit LSN;
+  `curntvalv status` says `SOURCE sqlserver`. No backfill or source reset
+  for SQL Server yet.
+- `make test-mssql` (SQL Server 2022 in Docker); CI runs the SQL Server
+  tests.
+
+### Upgrading from 1.2
+
+- Use `--mssql-url` only once every node runs this release: 1.2 nodes
+  cannot read SQL Server positions.
+
 ## [1.2.0]
 
 MariaDB through the MySQL source. Nothing changes for Postgres or MySQL

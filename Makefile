@@ -1,4 +1,4 @@
-.PHONY: test build baseline bench proto test-pg pg-up pg-down test-mysql mysql-up mysql-down test-mariadb mariadb-up mariadb-down test-ch ch-up ch-down test-sinks sinks-up sinks-down test-ext chaos failover-up failover-down test-failover test-upgrade
+.PHONY: test build baseline bench proto test-pg pg-up pg-down test-mysql mysql-up mysql-down test-mariadb mariadb-up mariadb-down test-mssql mssql-up mssql-down test-ch ch-up ch-down test-sinks sinks-up sinks-down test-ext chaos failover-up failover-down test-failover test-upgrade
 
 test:
 	go vet ./...
@@ -79,6 +79,25 @@ test-mariadb: mariadb-up
 	CURNTVALV_TEST_MYSQL_URL='$(MARIADB_TEST_URL)' go test -race -count=1 ./internal/source/mysql/
 	CURNTVALV_TEST_MYSQL_URL='$(MARIADB_TEST_URL)' go test -count=1 -run 'MySQL' ./cmd/curntvalv/
 
+# Tests that need SQL Server read CURNTVALV_TEST_MSSQL_URL (a sysadmin
+# login: the tests create databases and enable change data capture) and are
+# skipped without it. test-mssql starts a throwaway SQL Server 2022 with SQL
+# Server Agent (design D39); on arm64 Docker runs the amd64 image emulated.
+MSSQL_TEST_URL ?= sqlserver://sa:Curntvalv-1@127.0.0.1:51433?database=master&encrypt=disable
+
+mssql-up:
+	@docker inspect curntvalv-test-mssql >/dev/null 2>&1 || docker run -d --name curntvalv-test-mssql --platform linux/amd64 \
+		-p 127.0.0.1:51433:1433 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=Curntvalv-1 -e MSSQL_AGENT_ENABLED=true \
+		-e MSSQL_PID=Developer mcr.microsoft.com/mssql/server:2022-latest
+	@until docker exec curntvalv-test-mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Curntvalv-1 -Q 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
+
+mssql-down:
+	docker rm -f curntvalv-test-mssql
+
+test-mssql: mssql-up
+	CURNTVALV_TEST_MSSQL_URL='$(MSSQL_TEST_URL)' go test -race -count=1 ./internal/source/mssql/
+	CURNTVALV_TEST_MSSQL_URL='$(MSSQL_TEST_URL)' go test -count=1 -run MSSQL ./cmd/curntvalv/
+
 # Tests that need ClickHouse read CURNTVALV_TEST_CH_URL and are skipped
 # without it. test-ch starts a throwaway ClickHouse in Docker.
 CH_TEST_URL ?= http://default:curntvalv@127.0.0.1:58123
@@ -135,9 +154,10 @@ sinks-down:
 test-sinks: sinks-up
 	$(SINKS_ENV) $(MAKE) test
 
-# Everything, with Postgres, MySQL, ClickHouse and the other sink targets.
-test-ext: pg-up mysql-up ch-up sinks-up
-	CURNTVALV_TEST_PG_URL='$(PG_TEST_URL)' CURNTVALV_TEST_MYSQL_URL='$(MYSQL_TEST_URL)' CURNTVALV_TEST_CH_URL='$(CH_TEST_URL)' \
+# Everything, with Postgres, MySQL, SQL Server, ClickHouse and the other sink targets.
+test-ext: pg-up mysql-up mssql-up ch-up sinks-up
+	CURNTVALV_TEST_PG_URL='$(PG_TEST_URL)' CURNTVALV_TEST_MYSQL_URL='$(MYSQL_TEST_URL)' CURNTVALV_TEST_MSSQL_URL='$(MSSQL_TEST_URL)' \
+		CURNTVALV_TEST_CH_URL='$(CH_TEST_URL)' \
 		$(SINKS_ENV) $(MAKE) test
 
 # Random fault injection against a real cluster and Postgres (design §5).

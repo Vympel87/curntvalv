@@ -141,8 +141,9 @@ type Change struct {
 	// alone.
 	TxChanges uint32 `json:"tx_changes,omitempty"`
 	// GTID is set for changes of a MySQL source (design D35): the
-	// transaction's GTID, "uuid:number". LSN then shows the number the
-	// cluster gave the transaction.
+	// transaction's GTID, "uuid:number" (MariaDB "domain-server-seq"), or
+	// for SQL Server (D39) the commit LSN, "0x" and 20 hex digits. LSN then
+	// shows the number the cluster gave the transaction.
 	GTID string `json:"gtid,omitempty"`
 	// Columns is the new table definition, for OpSchema.
 	Columns []Column `json:"columns,omitempty"`

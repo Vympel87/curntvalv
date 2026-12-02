@@ -137,6 +137,8 @@ const (
 	Unknown Flavor = iota
 	MySQL
 	MariaDB
+	// MSSQL is a SQL Server position, an LSN (design D39).
+	MSSQL
 )
 
 func (f Flavor) String() string {
@@ -145,29 +147,36 @@ func (f Flavor) String() string {
 		return "mysql"
 	case MariaDB:
 		return "mariadb"
+	case MSSQL:
+		return "sqlserver"
 	}
 	return "unknown"
 }
 
 // FlavorOf tells the flavor of a GTID or position from its syntax: MySQL's
-// has a colon, MariaDB's dashes only.
+// has a colon, MariaDB's dashes only, a SQL Server LSN starts with 0x.
 func FlavorOf(s string) Flavor {
+	s = strings.TrimSpace(s)
 	switch {
-	case strings.TrimSpace(s) == "":
+	case s == "":
 		return Unknown
+	case strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X"):
+		return MSSQL
 	case strings.Contains(s, ":"):
 		return MySQL
 	}
 	return MariaDB
 }
 
-// Pos is a source position of either flavor: a MySQL GTID set or a MariaDB
-// GTID list. The zero value is an empty position of unknown flavor; the
-// first transaction added decides it. Not safe for concurrent use.
+// Pos is a source position of any flavor: a MySQL GTID set, a MariaDB
+// GTID list or a SQL Server LSN. The zero value is an empty position of
+// unknown flavor; the first transaction added decides it. Not safe for
+// concurrent use.
 type Pos struct {
 	flavor Flavor
 	set    Set
 	list   List
+	lsn    LSN // MSSQL: every transaction up to and including lsn
 }
 
 // ParsePos parses a position in either flavor's text form.
@@ -179,6 +188,8 @@ func ParsePos(s string) (Pos, error) {
 		p.set, err = Parse(s)
 	case MariaDB:
 		p.list, err = ParseList(s)
+	case MSSQL:
+		p.lsn, err = ParseLSN(s)
 	}
 	if err != nil {
 		return Pos{}, err
@@ -209,6 +220,12 @@ func PosOfList(l List) Pos {
 	return Pos{flavor: MariaDB, list: l.Clone()}
 }
 
+// PosOfLSN returns the SQL Server position up to and including l.
+func PosOfLSN(l LSN) Pos { return Pos{flavor: MSSQL, lsn: l} }
+
+// LSN returns the SQL Server position (zero for another flavor).
+func (p Pos) LSN() LSN { return p.lsn }
+
 // Flavor returns the position's flavor; Unknown while it is empty.
 func (p Pos) Flavor() Flavor { return p.flavor }
 
@@ -219,10 +236,12 @@ func (p Pos) Set() Set { return p.set }
 func (p Pos) List() List { return p.list }
 
 // Empty reports whether the position holds no transaction.
-func (p Pos) Empty() bool { return p.set.Empty() && p.list.Empty() }
+func (p Pos) Empty() bool { return p.flavor != MSSQL && p.set.Empty() && p.list.Empty() }
 
 // Clone returns an independent copy.
-func (p Pos) Clone() Pos { return Pos{flavor: p.flavor, set: p.set.Clone(), list: p.list.Clone()} }
+func (p Pos) Clone() Pos {
+	return Pos{flavor: p.flavor, set: p.set.Clone(), list: p.list.Clone(), lsn: p.lsn}
+}
 
 // Add adds one transaction, given in its flavor's text form. A GTID of the
 // other flavor is an error.
@@ -244,6 +263,14 @@ func (p *Pos) Add(g string) error {
 			return err
 		}
 		p.list.Add(x)
+	case MSSQL:
+		x, err := ParseLSN(g)
+		if err != nil {
+			return err
+		}
+		if p.flavor == Unknown || x.Compare(p.lsn) > 0 {
+			p.lsn = x
+		}
 	default:
 		return fmt.Errorf("%w: empty gtid", ErrSyntax)
 	}
@@ -261,6 +288,9 @@ func (p Pos) Contains(g string) bool {
 	case MariaDB:
 		x, err := ParseMariaGTID(g)
 		return err == nil && p.flavor == MariaDB && p.list.Contains(x)
+	case MSSQL:
+		x, err := ParseLSN(g)
+		return err == nil && p.flavor == MSSQL && x.Compare(p.lsn) <= 0
 	}
 	return false
 }
@@ -276,24 +306,54 @@ func (p Pos) ContainsPos(o Pos) bool {
 		return false
 	case p.flavor == MySQL:
 		return p.set.ContainsSet(o.set)
+	case p.flavor == MSSQL:
+		return o.lsn.Compare(p.lsn) <= 0
 	}
 	return p.list.ContainsList(o.list)
 }
 
 // String returns the canonical text form of the position's flavor.
 func (p Pos) String() string {
-	if p.flavor == MariaDB {
+	switch p.flavor {
+	case MariaDB:
 		return p.list.String()
+	case MSSQL:
+		return p.lsn.String()
 	}
 	return p.set.String()
 }
 
-// ValidGTID reports whether s is a GTID of either flavor.
+// ValidGTID reports whether s is a transaction id of any flavor: a GTID,
+// or the commit LSN of a SQL Server transaction.
 func ValidGTID(s string) bool {
-	if FlavorOf(s) == MySQL {
-		_, err := ParseGTID(s)
-		return err == nil
+	var err error
+	switch FlavorOf(s) {
+	case MySQL:
+		_, err = ParseGTID(s)
+	case MSSQL:
+		_, err = ParseLSN(s)
+	default:
+		_, err = ParseMariaGTID(s)
 	}
-	_, err := ParseMariaGTID(s)
 	return err == nil
+}
+
+// Canonical returns a valid transaction id of any flavor in its canonical
+// form, and s itself if it is not valid.
+func Canonical(s string) string {
+	switch FlavorOf(s) {
+	case MySQL:
+		if x, err := ParseGTID(s); err == nil {
+			return x.String()
+		}
+	case MSSQL:
+		if x, err := ParseLSN(s); err == nil {
+			return x.String()
+		}
+	default:
+		if x, err := ParseMariaGTID(s); err == nil {
+			return x.String()
+		}
+	}
+	return s
 }

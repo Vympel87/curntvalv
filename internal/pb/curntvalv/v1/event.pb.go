@@ -301,6 +301,9 @@ type TxBatch struct {
 	// the position has no gtid but gtid_set: every transaction the source
 	// has read so far, stored or skipped, in MySQL's text form (possibly
 	// empty: the first position of a server without transactions).
+	// MariaDB (D38) uses its GTIDs and GTID lists in the same fields; SQL
+	// Server (D39) the commit LSN of the transaction in gtid and the LSN up
+	// to which everything is read in gtid_set, "0x" and 20 hex digits.
 	Gtid          string  `protobuf:"bytes,12,opt,name=gtid,proto3" json:"gtid,omitempty"`
 	GtidSet       *string `protobuf:"bytes,13,opt,name=gtid_set,json=gtidSet,proto3,oneof" json:"gtid_set,omitempty"`
 	unknownFields protoimpl.UnknownFields
