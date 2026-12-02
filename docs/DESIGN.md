@@ -1257,7 +1257,7 @@ programs depend on. What breaks it waits for 2.0.
     of the old release after its log was cut behind snapshots and starts
     every node on the new build from the same data directories. For 1.0
     both run from every release from 0.4 to 0.10 (`UPGRADE_FROM`), for 1.1
-    also from 1.0, for 1.2 also from 1.1. Rolling
+    also from 1.0, for 1.2 also from 1.1, for 1.3 also from 1.2. Rolling
     upgrades from 0.2.1 and 0.3 cannot work, since those nodes cannot read
     the snapshot format a new leader sends (version 7, from 0.4), so only
     the stopped upgrade runs from them (`STOPPED_UPGRADE_FROM`). 0.1 and
@@ -1578,7 +1578,10 @@ do not change, as for MySQL (D35). Backfill is D40, source reset D41.
   maintains, through `database/sql`.
 - **Rolling upgrades.** Nodes of 1.2 cannot parse SQL Server positions
   and would skip its batches as anomalies, so `--mssql-url` is used only
-  once every node runs 1.3.
+  once every node runs 1.3. `internal/fsm/testdata/v1.3` holds SQL Server
+  log entries (a start, a split transaction, a position-only batch, a
+  reset to the zero LSN) and a version 9 snapshot written by 1.3, which
+  later releases must read (D34).
 - **Testing.** `make test-mssql` (SQL Server 2022 in Docker, amd64; on
   arm64 emulated) runs the source's tests: types, a transaction over two
   tables split into batches, resuming a partly stored transaction,

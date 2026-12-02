@@ -6,7 +6,10 @@ All notable changes are listed here. The format follows
 break compatibility; from 1.0 on, the promise in README "Compatibility"
 (design D34) holds for every 1.x release.
 
-## [Unreleased]
+## [1.3.0]
+
+A SQL Server source, with backfill and source reset. Nothing changes for
+Postgres, MySQL or MariaDB clusters.
 
 ### Added
 
@@ -33,11 +36,15 @@ break compatibility; from 1.0 on, the promise in README "Compatibility"
   old and the new LSN in `previous_gtid_set` and `gtid_set`.
 - `make test-mssql` (SQL Server 2022 in Docker); CI runs the SQL Server
   tests.
+- `make test-upgrade` and CI also upgrade from 1.2.0 (rolling and
+  stopped).
 
 ### Upgrading from 1.2
 
-- Use `--mssql-url` only once every node runs this release: 1.2 nodes
-  cannot read SQL Server positions.
+- One node at a time, as usual; Postgres, MySQL and MariaDB clusters need
+  nothing else.
+- Use `--mssql-url` only once every node runs 1.3: 1.2 nodes cannot read
+  SQL Server positions and would skip its transactions.
 
 ## [1.2.0]
 
@@ -473,6 +480,7 @@ First release. Early development: not ready for production.
 - No Postgres failover handling yet (design D7), no initial table
   snapshot, static membership.
 
+[1.3.0]: https://github.com/Vympel87/curntvalv/releases/tag/v1.3.0
 [1.2.0]: https://github.com/Vympel87/curntvalv/releases/tag/v1.2.0
 [1.1.0]: https://github.com/Vympel87/curntvalv/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Vympel87/curntvalv/releases/tag/v1.0.0

@@ -1,0 +1,4 @@
+source commit=7 end=7 partial=8 next_seq=1 anomalies=0 system=0 timeline=0
+last_change 8
+mysql true set=0x0000002C000001000002 partial_gtid=0x0000002C000002000002
+schema 15928051005686117435 shop.orders identity=f id:20:true:int unsigned,at:1114:false:datetime(3)

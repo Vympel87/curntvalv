@@ -2,7 +2,7 @@
 
 Each milestone ends with something that can be run and shown.
 
-Done: M0–M7 (v0.1.0), v0.2.0 to v0.10.0, v1.0.0, v1.1.0, v1.2.0.
+Done: M0–M7 (v0.1.0), v0.2.0 to v0.10.0, v1.0.0, v1.1.0, v1.2.0, v1.3.0.
 
 | # | Milestone | Done when |
 |---|---|---|
@@ -102,7 +102,7 @@ Done: M0–M7 (v0.1.0), v0.2.0 to v0.10.0, v1.0.0, v1.1.0, v1.2.0.
 - MariaDB 10.5+ through the MySQL source: its GTIDs, checks, reset and
   backfill (design D38) (done)
 
-## v1.3: SQL Server (next)
+## v1.3: SQL Server (done)
 
 - SQL Server through its change data capture tables: LSN positions,
   exactly-once across leader changes, transaction order across tables,
@@ -113,7 +113,7 @@ Done: M0–M7 (v0.1.0), v0.2.0 to v0.10.0, v1.0.0, v1.1.0, v1.2.0.
 - `source reset` for SQL Server (accept changes the cleanup removed) (D41)
   (done)
 
-## After 1.3
+## After 1.3 (next)
 
 - Other databases as asked. Every database captures changes its own way,
   so each is a source of its own next to `internal/source/pg`,
