@@ -71,6 +71,7 @@ flag server --listen string
 flag server --log-level string
 flag server --mssql-tables string
 flag server --mssql-url string
+flag server --mssql-watermark-table string
 flag server --mysql-server-id uint
 flag server --mysql-tables string
 flag server --mysql-url string

@@ -188,11 +188,14 @@ type nopTransport struct{}
 
 func (nopTransport) Send(raft.Message) {}
 
-func runSource(t *testing.T, cfg Config, n *testNode) (*Source, func()) {
+func runSource(t *testing.T, cfg Config, n *testNode, setup ...func(*Source)) (*Source, func()) {
 	t.Helper()
 	src, err := New(cfg, n.node, n.fsm)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, f := range setup {
+		f(src)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -211,6 +214,7 @@ type storedEvent struct {
 	final  bool
 	op     pb.Op
 	table  string
+	schema string // id
 	before []string
 	values []string // of the after image, else the before image; NULL as "<null>"
 }
@@ -252,7 +256,8 @@ func (n *testNode) events() []storedEvent {
 			}
 			for i, ev := range tb.GetEvents() {
 				se := storedEvent{lsn: tb.GetCommitLsn(), seq: tb.GetFirstSeq() + uint32(i), gtid: tb.GetGtid(),
-					at: tb.GetCommitTimeUs(), final: tb.GetFinal(), op: ev.GetOp(), before: rowStrings(ev.GetBefore())}
+					at: tb.GetCommitTimeUs(), final: tb.GetFinal(), op: ev.GetOp(), before: rowStrings(ev.GetBefore()),
+					schema: fmt.Sprint(ev.GetSchemaId())}
 				if sc, ok := n.fsm.Schema(ev.GetSchemaId()); ok {
 					se.table = sc.GetName()
 				}
@@ -589,8 +594,10 @@ func TestCleanupLosesChanges(t *testing.T) {
 		last = e.maxLSN()
 		return c == 2
 	})
-	// The cleanup removes everything before the second insert.
+	// The cleanup removes everything before the second insert, as the
+	// cleanup job does: change rows and commit times.
 	e.exec("EXEC sys.sp_cdc_cleanup_change_table @capture_instance = N'dbo_orders', @low_water_mark = @p1, @threshold = 5000", last[:])
+	e.exec("DELETE FROM cdc.lsn_time_mapping WHERE start_lsn < @p1", last[:])
 	src, _ := runSource(t, e.config(Limits{}), n)
 	if msg := waitHealth(t, src, "failed"); !strings.Contains(msg, "no longer have changes") {
 		t.Fatalf("error %q", msg)

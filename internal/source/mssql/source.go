@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,7 @@ type Node interface {
 type State interface {
 	Source() fsm.SourceState
 	HasSchema(id uint64) bool
+	Backfills() []*pb.Backfill
 }
 
 // Limits bound the size of one TxBatch. A transaction that exceeds them is
@@ -65,7 +67,14 @@ type Config struct {
 	// without captured changes. Default 10s.
 	StatusInterval time.Duration
 	Limits         Limits
-	Logger         *slog.Logger
+	// WatermarkTable is the "schema.table" backfills write their
+	// watermarks to (design D40); default DefaultWatermarkTable. It needs a
+	// capture instance, which an operator creates.
+	WatermarkTable string
+	// BackfillInitial starts a backfill of every captured table with a key
+	// when the cluster starts from nothing.
+	BackfillInitial bool
+	Logger          *slog.Logger
 }
 
 var (
@@ -101,6 +110,10 @@ type Source struct {
 	lastErr    string
 	stats      Stats
 	failedTerm uint64
+
+	// afterChunkRead runs between reading a backfill chunk and writing its
+	// high watermark; tests widen the window with it.
+	afterChunkRead func()
 }
 
 // Stats count what this node proposed to the log since it started.
@@ -130,6 +143,9 @@ func New(cfg Config, node Node, state State) (*Source, error) {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	cfg.Limits = cfg.Limits.withDefaults()
+	if cfg.WatermarkTable == "" {
+		cfg.WatermarkTable = DefaultWatermarkTable
+	}
 	return &Source{cfg: cfg, db: db, capture: capture, node: node, state: state,
 		log: cfg.Logger.With("component", "sqlserver-source"), health: "standby"}, nil
 }
@@ -183,16 +199,6 @@ func isFatal(err error) bool {
 // Reset is not supported yet (design D39).
 func (s *Source) Reset(context.Context) (uint64, *pb.SourceReset, error) {
 	return 0, nil, fmt.Errorf("%w: source reset", ErrNotSupported)
-}
-
-// StartBackfill is not supported yet (design D39).
-func (s *Source) StartBackfill(context.Context, []string) (uint64, []string, error) {
-	return 0, nil, fmt.Errorf("%w: backfill", ErrNotSupported)
-}
-
-// CancelBackfill is not supported yet (design D39).
-func (s *Source) CancelBackfill(context.Context, []string) (uint64, []string, error) {
-	return 0, nil, fmt.Errorf("%w: backfill", ErrNotSupported)
 }
 
 // Run ingests while this node is the leader, until ctx is cancelled. When
@@ -338,8 +344,8 @@ type instance struct {
 	name          string
 	schema, table string
 	start         gtid.LSN
-	created       time.Time // in the server's time zone
 	keys          []string
+	columns       []string // captured columns
 }
 
 // listInstances reads the capture instances the login may read.
@@ -357,7 +363,7 @@ func listInstances(ctx context.Context, db *sql.DB) ([]instance, error) {
 	for i, n := range names {
 		idx[n] = i
 	}
-	for _, n := range []string{"source_schema", "source_table", "capture_instance", "start_lsn", "create_date", "index_column_list"} {
+	for _, n := range []string{"source_schema", "source_table", "capture_instance", "start_lsn", "index_name", "index_column_list", "captured_column_list"} {
 		if _, ok := idx[n]; !ok {
 			return nil, fmt.Errorf("%w: sp_cdc_help_change_data_capture has no column %s", ErrProtocol, n)
 		}
@@ -386,8 +392,12 @@ func listInstances(ctx context.Context, db *sql.DB) ([]instance, error) {
 		if in.start, err = gtid.LSNOf(b); err != nil {
 			return nil, fmt.Errorf("%w: start_lsn of %s: %v", ErrProtocol, in.name, err)
 		}
-		in.created, _ = vals[idx["create_date"]].(time.Time)
-		in.keys = splitColumnList(str("index_column_list"))
+		// Without a key index, index_column_list repeats the previous
+		// row's list (seen on SQL Server 2022): only index_name tells.
+		if str("index_name") != "" {
+			in.keys = splitColumnList(str("index_column_list"))
+		}
+		in.columns = splitColumnList(str("captured_column_list"))
 		out = append(out, in)
 	}
 	if err := rows.Err(); err != nil {
@@ -527,6 +537,9 @@ func (s *Source) session(ctx context.Context, term uint64) error {
 		}
 		stored = gtid.PosOfLSN(*maxLSN)
 		s.log.Info("new cluster: capturing changes after the database's current position", "lsn", maxLSN.String())
+		if err := s.queueInitial(ctx, db, term); err != nil {
+			return err
+		}
 	} else if maxLSN == nil || stored.LSN().Compare(*maxLSN) > 0 {
 		have := "nothing"
 		if maxLSN != nil {
@@ -543,6 +556,12 @@ func (s *Source) session(ctx context.Context, term uint64) error {
 		}
 		st.partial, st.partialSeq, st.partialCounter = &p, pos.PartialNextSeq, pos.PartialLSN
 	}
+	// Backfills run beside the stream for as long as it lasts.
+	st.bf = &window{}
+	bctx, cancel := context.WithCancel(ctx)
+	bdone := make(chan struct{})
+	go func() { defer close(bdone); s.runBackfills(bctx, db, st.bf, term) }()
+	defer func() { cancel(); <-bdone }()
 	s.setHealth("running", nil)
 	s.log.Info("ingest started", "database", s.db, "tables", s.capture.String(), "from", st.pos.String(),
 		"partial_lsn", pos.PartialGTID)
@@ -583,6 +602,10 @@ type stream struct {
 
 	tables map[string]*table // by capture instance
 	sent   map[uint64]bool   // schemas proposed in this session
+	bf     *window           // the backfill window (design D40)
+	// current is the capture instance each table is read from in this
+	// range, by "schema.table".
+	current map[string]string
 }
 
 // drain waits until every proposal has an outcome, so that the next session
@@ -692,6 +715,7 @@ func (st *stream) run(ctx context.Context) error {
 // commit order.
 type cursor struct {
 	in   instance
+	mark int // the watermark table's: index of its mark column, else -1
 	t    *table
 	rows *sql.Rows
 	vals []any // the current row: time, lsn, seqval, operation, update mask, columns
@@ -781,7 +805,18 @@ func (st *stream) read(ctx context.Context, to gtid.LSN) error {
 			c.rows.Close()
 		}
 	}()
-	for _, in := range pick(all, st.src.capture, from) {
+	ins := pick(all, st.src.capture, from)
+	ins = slices.DeleteFunc(ins, func(in instance) bool { return st.src.isWatermark(in.schema, in.table) })
+	var wm []instance
+	for _, in := range all {
+		if st.src.isWatermark(in.schema, in.table) {
+			wm = append(wm, in)
+		}
+	}
+	ins = append(ins, pick(wm, &Filter{}, from)...)
+	st.current = map[string]string{}
+	for _, in := range ins {
+		st.current[in.schema+"."+in.table] = in.name
 		var minB []byte
 		if err := st.db.QueryRowContext(ctx, "SELECT sys.fn_cdc_get_min_lsn(@p1)", in.name).Scan(&minB); err != nil {
 			return fmt.Errorf("sqlserver: read the min LSN of %s: %w", in.name, err)
@@ -795,9 +830,13 @@ func (st *stream) read(ctx context.Context, to gtid.LSN) error {
 		}
 		start := from
 		if lo.Compare(from) > 0 {
-			// The instance has nothing before lo: either it was created
-			// after the position (a new table, or a definition that
-			// changed), or the cleanup removed changes not read yet.
+			// The instance has nothing before lo: either it started after
+			// the position (a new table, a definition that changed, or a
+			// new cluster whose start the capture job had not passed yet),
+			// or the cleanup removed changes not read yet. The cleanup job
+			// also removes the commit times of cdc.lsn_time_mapping below
+			// its low water mark, so the position's time is gone exactly
+			// when the cleanup passed it (design D39).
 			if posTime == nil {
 				t, err := st.lsnTime(ctx, st.pos)
 				if err != nil {
@@ -805,7 +844,7 @@ func (st *stream) read(ctx context.Context, to gtid.LSN) error {
 				}
 				posTime = &t
 			}
-			if posTime.IsZero() || !in.created.After(*posTime) {
+			if posTime.IsZero() {
 				return fmt.Errorf("%w: %s.%s (capture instance %s) starts at %s, the cluster has read up to %s",
 					ErrChangesLost, in.schema, in.table, in.name, lo, st.pos)
 			}
@@ -817,10 +856,16 @@ func (st *stream) read(ctx context.Context, to gtid.LSN) error {
 		if err != nil {
 			return fmt.Errorf("sqlserver: read changes of %s: %w", in.name, err)
 		}
-		c := &cursor{in: in, rows: rows}
+		c := &cursor{in: in, rows: rows, mark: -1}
 		cursors = append(cursors, c)
 		if c.t, err = st.tableOf(in, rows); err != nil {
 			return err
+		}
+		if st.src.isWatermark(in.schema, in.table) {
+			c.mark = slices.IndexFunc(c.t.cols, func(col column) bool { return strings.EqualFold(col.name, "mark") })
+			if c.mark < 0 {
+				return fmt.Errorf("%w: the watermark table's capture instance %s has no column mark", ErrConfig, in.name)
+			}
 		}
 		c.vals = make([]any, prefixColumns+len(c.t.cols))
 		if err := c.advance(); err != nil {
@@ -934,6 +979,9 @@ type txBuilder struct {
 	before  *pb.Row // the old row of an update, waiting for its new row
 	beforeC *cursor
 	beforeS gtid.LSN
+	chunk   *chunk // a backfill chunk whose high watermark the transaction holds
+	// backfill is the progress of the chunk in the pending events.
+	backfill *pb.BackfillChunk
 }
 
 func (tx *txBuilder) add(ctx context.Context, c *cursor, r changeRow, tz time.Duration) error {
@@ -959,6 +1007,19 @@ func (tx *txBuilder) add(ctx context.Context, c *cursor, r changeRow, tz time.Du
 			tx.counter = st.counter
 		}
 	}
+	if c.mark >= 0 {
+		// A backfill watermark: never an event (design D40).
+		if (r.op == 2 || r.op == 4) && st.bf != nil {
+			mark, _ := r.cols[c.mark].(string)
+			if ch := st.bf.watermark(mark); ch != nil {
+				if tx.chunk != nil {
+					tx.chunk.outcome <- "two high watermarks in one transaction"
+				}
+				tx.chunk = ch
+			}
+		}
+		return nil
+	}
 	row, err := c.t.row(r.cols)
 	if err != nil {
 		return err
@@ -982,6 +1043,9 @@ func (tx *txBuilder) add(ctx context.Context, c *cursor, r changeRow, tz time.Du
 		return fmt.Errorf("%w: __$operation %d in %s", ErrProtocol, r.op, c.in.name)
 	}
 	ev.SchemaId = c.t.schema.GetId()
+	if st.bf != nil {
+		st.bf.observe(c.in.schema+"."+c.in.table, c.t.schema, ev.Before, ev.After)
+	}
 	tx.seq++
 	if tx.seq <= tx.skip {
 		return nil // stored before
@@ -1023,8 +1087,9 @@ func (tx *txBuilder) flush(ctx context.Context, final bool) error {
 	st := tx.st
 	tb := &pb.TxBatch{
 		CommitLsn: tx.counter, EndLsn: tx.counter, CommitTimeUs: unixMicro(tx.at), Gtid: tx.lsn.String(),
-		FirstSeq: tx.first, Final: final, Events: tx.events, Schemas: tx.schemas,
+		FirstSeq: tx.first, Final: final, Events: tx.events, Schemas: tx.schemas, Backfill: tx.backfill,
 	}
+	tx.backfill = nil
 	if err := st.propose(ctx, tb); err != nil {
 		return err
 	}
@@ -1049,6 +1114,10 @@ func (tx *txBuilder) finish(ctx context.Context) error {
 	if tx.before != nil {
 		return fmt.Errorf("%w: old row of an update without its new row in %s", ErrProtocol, tx.beforeC.in.name)
 	}
+	if c := tx.chunk; c != nil {
+		tx.chunk = nil
+		return tx.storeChunk(ctx, c)
+	}
 	if len(tx.events) == 0 && tx.first == tx.skip && tx.skip > 0 {
 		// Everything was stored before but the end: store the end.
 		return tx.flush(ctx, true)
@@ -1057,4 +1126,31 @@ func (tx *txBuilder) finish(ctx context.Context) error {
 		return nil
 	}
 	return tx.flush(ctx, true)
+}
+
+// storeChunk stores a backfill chunk as the transaction of its high
+// watermark, which is the reader's own write and holds nothing else. The
+// reader keeps a chunk within the batch limits, so it is never split.
+func (tx *txBuilder) storeChunk(ctx context.Context, c *chunk) error {
+	st := tx.st
+	if tx.seq > 0 || tx.skip > 0 {
+		c.outcome <- "high watermark in a transaction with other changes"
+		return tx.flush(ctx, true)
+	}
+	if name, ok := st.current[c.table]; ok && name != c.instance {
+		c.outcome <- "the stream reads the table with another definition"
+		return nil
+	}
+	evs := c.events()
+	if s := c.schema; len(evs) > 0 && !st.sent[s.GetId()] && !st.src.state.HasSchema(s.GetId()) {
+		tx.schemas = append(tx.schemas, s)
+		st.sent[s.GetId()] = true
+	}
+	tx.events = evs
+	tx.backfill = &pb.BackfillChunk{Table: c.table, Id: c.id, AfterKey: c.afterKey, LastKey: c.lastKey, Done: c.done}
+	if err := tx.flush(ctx, true); err != nil {
+		return err
+	}
+	c.outcome <- ""
+	return nil
 }

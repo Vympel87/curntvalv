@@ -290,6 +290,7 @@ func parseServerFlags(args []string, stderr io.Writer, getenv func(string) strin
 	mysqlWatermark := fs.String("mysql-watermark-table", "", "DB.TABLE MySQL backfills write their watermarks to, created if missing (default: curntvalv_watermark in the URL's database)")
 	mysqlServerID := fs.Uint("mysql-server-id", mysqlsource.DefaultServerID, "replica server_id the MySQL source reads the binlog with; unlike any real replica's")
 	mssqlURL := fs.String("mssql-url", getenv("CURNTVALV_MSSQL_URL"), "SQL Server URL to capture changes from instead, sqlserver://USER:PASSWORD@HOST:PORT?database=DB\n(env CURNTVALV_MSSQL_URL; reads the change data capture tables; design D39)")
+	mssqlWatermark := fs.String("mssql-watermark-table", "", "SCHEMA.TABLE SQL Server backfills write their watermarks to; it needs a capture instance (default: dbo.curntvalv_watermark)")
 	mssqlTables := fs.String("mssql-tables", "", "tables the SQL Server source captures, SCHEMA.TABLE patterns with *, comma-separated (default: every table with a capture instance)")
 	backfillInitial := fs.Bool("backfill-initial", false, "when the cluster starts from nothing, also copy the existing rows of every published table with a primary key into the log")
 	tlsCert := fs.String("tls-cert", "", "this node's TLS certificate (PEM); with --tls-key and --tls-ca enables TLS, mutual between nodes")
@@ -356,7 +357,7 @@ func parseServerFlags(args []string, stderr io.Writer, getenv func(string) strin
 		pg:       pgsource.Config{URL: *pgURL, Slot: *pgSlot, Publication: *pgPub, BackfillInitial: *backfillInitial},
 		mysql: mysqlsource.Config{URL: *mysqlURL, ServerID: uint32(*mysqlServerID), WatermarkTable: *mysqlWatermark,
 			BackfillInitial: *backfillInitial},
-		mssql:      mssqlsource.Config{URL: *mssqlURL},
+		mssql:      mssqlsource.Config{URL: *mssqlURL, WatermarkTable: *mssqlWatermark, BackfillInitial: *backfillInitial},
 		httpListen: *httpListen,
 		tlsCert:    *tlsCert,
 		tlsKey:     *tlsKey,
@@ -387,8 +388,6 @@ func parseServerFlags(args []string, stderr io.Writer, getenv func(string) strin
 		switch {
 		case *pgURL != "" || *mysqlURL != "":
 			return serverConfig{}, usageErr("--mssql-url with --pg-url or --mysql-url: a cluster reads one source")
-		case *backfillInitial:
-			return serverConfig{}, usageErr("--backfill-initial: the SQL Server source has no backfill yet")
 		}
 		for t := range strings.SplitSeq(*mssqlTables, ",") {
 			if t = strings.TrimSpace(t); t != "" {
@@ -398,8 +397,8 @@ func parseServerFlags(args []string, stderr io.Writer, getenv func(string) strin
 		if _, err := mssqlsource.New(cfg.mssql, nil, nil); err != nil {
 			return serverConfig{}, usageErr("--mssql-url: %v", err)
 		}
-	} else if *mssqlTables != "" {
-		return serverConfig{}, usageErr("--mssql-tables needs --mssql-url")
+	} else if *mssqlTables != "" || *mssqlWatermark != "" {
+		return serverConfig{}, usageErr("--mssql-tables and --mssql-watermark-table need --mssql-url")
 	}
 	if n := countSet(*tlsCert, *tlsKey, *tlsCA); n != 0 && n != 3 {
 		return serverConfig{}, usageErr("--tls-cert, --tls-key and --tls-ca go together")

@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -234,5 +235,53 @@ func TestEndToEndMSSQLClickHouseMirror(t *testing.T) {
 	if !strings.Contains(types, "Int32") || !strings.Contains(types, "Decimal(10, 2)") || !strings.Contains(types, "DateTime64(6") ||
 		!strings.Contains(types, "UUID") {
 		t.Fatalf("mirror column types %s", types)
+	}
+}
+
+// TestEndToEndMSSQLBackfill: rows that existed before the cluster reach a
+// subscriber through `curntvalv backfill start` (design D40), each exactly
+// once, also when the leader is killed halfway.
+func TestEndToEndMSSQLBackfill(t *testing.T) {
+	f := newMsFixture(t, "CREATE TABLE dbo.rows_t (id int PRIMARY KEY)",
+		"CREATE TABLE dbo.curntvalv_watermark (id tinyint PRIMARY KEY, mark varchar(64) NOT NULL)")
+	const before = 20_000
+	f.exec(fmt.Sprintf("INSERT INTO dbo.rows_t SELECT value FROM GENERATE_SERIES(1, %d)", before))
+	c := newE2EWith(t, f.env())
+	sub := c.subscribe("--table", "dbo.rows_t")
+	waitE2E(t, "ingest", 180*time.Second, func() bool { return c.logCount("ingest started") >= 1 })
+
+	if _, err := c.cli("backfill", "start", "nope"); err == nil || !strings.Contains(err.Error(), "no capture instance") {
+		t.Fatalf("unknown table: %v", err)
+	}
+	out := c.mustCLI("backfill", "start", "rows_t") // in dbo
+	if !strings.Contains(out, "backfill started") || !strings.Contains(out, "dbo.rows_t") {
+		t.Fatalf("start output: %s", out)
+	}
+	waitE2E(t, "backfill progress", 120*time.Second, func() bool { _, n := c.backfillStatus("dbo.rows_t"); return n >= 2000 })
+	if state, n := c.backfillStatus("dbo.rows_t"); state != "running" {
+		t.Fatalf("backfill %s with %d rows before the kill; make the table larger", state, n)
+	}
+	c.kill(c.leader())
+	f.exec("INSERT INTO dbo.rows_t VALUES (@p1)", before+1)
+	waitE2E(t, "backfill done", 240*time.Second, func() bool { s, _ := c.backfillStatus("dbo.rows_t"); return s == "done" })
+	_, stored := c.backfillStatus("dbo.rows_t")
+	if stored < before || stored > before+1 {
+		t.Fatalf("backfill stored %d rows, want %d or %d", stored, before, before+1)
+	}
+	waitE2E(t, "subscriber has the backfill", 60*time.Second, func() bool {
+		return strings.Count(sub.out.String(), `"op":"backfill"`) >= stored
+	})
+	seen := map[int]bool{}
+	for _, m := range backfillRowRe.FindAllStringSubmatch(sub.out.String(), -1) {
+		id, _ := strconv.Atoi(m[1])
+		if seen[id] {
+			t.Fatalf("row %d backfilled twice", id)
+		}
+		seen[id] = true
+	}
+	for id := 1; id <= before; id++ {
+		if !seen[id] {
+			t.Fatalf("row %d not backfilled", id)
+		}
 	}
 }

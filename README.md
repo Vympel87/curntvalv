@@ -634,9 +634,26 @@ Limits for now:
   stops with the reason; raise the retention
   (`sys.sp_cdc_change_job @job_type = N'cleanup', @retention = MINUTES`)
   if that can happen.
-- No backfill and no `source reset` for SQL Server yet.
+- No `source reset` for SQL Server yet.
 - Commit times come from `cdc.lsn_time_mapping` (3 ms precision, server
   time zone turned into UTC with its current offset).
+
+Backfill works as for Postgres (design D40). It writes watermarks to a
+table with a capture instance, which you create once:
+
+```sql
+CREATE TABLE dbo.curntvalv_watermark (id tinyint PRIMARY KEY, mark varchar(64) NOT NULL);
+EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'curntvalv_watermark', @role_name = NULL;
+GRANT INSERT, UPDATE, SELECT ON dbo.curntvalv_watermark TO curntvalv;
+```
+
+```bash
+curntvalv backfill start orders sales.customers   # schema.table, or a table in dbo
+```
+
+Tables need a primary key (or the unique index their capture instance
+uses); `datetime2(7)` key columns cannot be paged (use datetime2(6) or
+less). `--mssql-watermark-table SCHEMA.TABLE` names another table.
 
 ## Dashboard and metrics
 

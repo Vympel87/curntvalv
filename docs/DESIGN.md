@@ -1506,7 +1506,8 @@ copies changes of enabled tables from the transaction log into change
 tables, and the source reads those. Reading the log directly is not
 documented, so this is the supported way. The log, sinks and subscribers
 do not change, as for MySQL (D35). Stage 1 is streaming; backfill and
-source reset follow (`backfill` and `source reset` say so until then).
+source reset follow (backfill is D40; `source reset` says it is not
+supported until then).
 
 - **Server setup.** CDC on for the database (`sys.sp_cdc_enable_db`) and a
   capture instance per table (`sys.sp_cdc_enable_table`), SQL Server
@@ -1589,6 +1590,62 @@ source reset follow (`backfill` and `source reset` say so until then).
   cleanup removing unread changes, a login with only `SELECT`; and the
   end-to-end tests: leader kills under a writer (log and subscriber have
   every row once, in order) and a ClickHouse mirror. CI runs them.
+- **Lost changes, measured.** The cleanup job deletes change rows and the
+  commit times of `cdc.lsn_time_mapping` below one low water mark (checked
+  on SQL Server 2022: after a cleanup the table starts at it). So the
+  check above asks for the position's commit time: present means the
+  cleanup has not passed the position, and an instance starting after it
+  started later (also a new cluster whose start LSN is older than an
+  instance the capture job had not reached yet); gone means changes may
+  be lost. A cleanup of one instance by hand
+  (`sys.sp_cdc_cleanup_change_table`) leaves the times and is not caught.
+- **Key columns.** `sp_cdc_help_change_data_capture` lists the previous
+  instance's key columns for an instance without a key index (seen on
+  2022), so keys are taken only when `index_name` is set.
+
+### D40. SQL Server backfill
+
+Backfill for the SQL Server source works as D36 does for MySQL: chunks in
+key order between two watermarks, rows whose key changed in between
+dropped, the rest stored at the high watermark's place in the log.
+
+- **Watermarks.** The watermark table (`--mssql-watermark-table`, default
+  `dbo.curntvalv_watermark`, `id tinyint PRIMARY KEY, mark varchar(64)`)
+  needs a capture instance so the watermarks arrive through the change
+  tables in commit order with everything else. Enabling CDC needs
+  db_owner, so an operator creates it; the source checks for it and says
+  what to run. The login needs `INSERT, UPDATE, SELECT` on it. Its rows
+  are never events; the stream reads its instance whatever
+  `--mssql-tables` says.
+- **Consistency.** The chunk is read after the low watermark committed,
+  with `READCOMMITTEDLOCK`: a row is visible only after the transaction
+  that wrote it released its locks, which is after its commit record. So
+  a change the read did not see commits after the low watermark, and one
+  it saw commits before the high watermark; both cases put its key in the
+  window, or before it with the read seeing it. SQL Server commits in log
+  order, so commit LSN order is visibility order (MySQL needed
+  `binlog_order_commits` for this). Under read committed snapshot the hint
+  still takes locks.
+- **Same schema.** The chunk is read with the capture instance's columns
+  (`captured_column_list`) and keys, and typed by the same result-set
+  types as the change function's, so backfilled and streamed rows have one
+  schema id and the same values. A chunk read with another instance than
+  the stream reads the table from at the high watermark (a definition
+  change in progress) is read again.
+- **Keys.** The instance's key index (primary key or the unique index
+  given to `sp_cdc_enable_table`); key types must page as their text
+  converts back: not xml, text, image, CLR types, and not temporal types
+  with 100 ns digits (datetime2(7), the default, is refused). Composite
+  keys page with `(k1 > v1) OR (k1 = v1 AND k2 > v2) ...`.
+- **Initial backfill.** `--backfill-initial` queues every captured table
+  with a key when a new cluster stores its start.
+- **Testing.** Writers update, delete and insert while a table is
+  backfilled, with a test hook that widens the gap between the read and
+  the high watermark: the log replayed equals the table and no row is
+  backfilled twice (removing the window check makes it fail). Composite
+  typed keys, the schema id shared with the stream, the initial backfill,
+  refusals (no watermark table, no instance, unpageable key) and an
+  end-to-end backfill with a leader kill.
 
 ## 4. Data model
 

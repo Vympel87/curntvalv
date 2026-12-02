@@ -174,12 +174,6 @@ func TestNotSupported(t *testing.T) {
 	if _, _, err := s.Reset(t.Context()); !errors.Is(err, ErrNotSupported) {
 		t.Fatal(err)
 	}
-	if _, _, err := s.StartBackfill(t.Context(), []string{"x"}); !errors.Is(err, ErrNotSupported) {
-		t.Fatal(err)
-	}
-	if _, _, err := s.CancelBackfill(t.Context(), []string{"x"}); !errors.Is(err, ErrNotSupported) {
-		t.Fatal(err)
-	}
 	if st, _ := s.Health(); st != "standby" || s.Flavor() != "sqlserver" {
 		t.Fatal("initial state")
 	}

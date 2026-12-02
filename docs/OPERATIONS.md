@@ -173,6 +173,11 @@ EXEC sys.sp_cdc_disable_table @source_schema = N'dbo', @source_name = N'orders',
      @capture_instance = N'dbo_orders';
 ```
 
+**Backfill** needs the watermark table with its capture instance (README
+"SQL Server"). Backfill reads take shared locks for a moment per chunk
+(`READCOMMITTEDLOCK`), so they wait for writers holding locks on those
+rows and briefly block writers; a chunk is at most 1000 rows or 1 MiB.
+
 **Failover.** LSNs belong to one database. After an Always On failover
 the database (and its CDC tables) is the same, so ingest continues once
 the capture job runs on the new primary (create the CDC jobs there, as
