@@ -138,7 +138,9 @@ schema change events (`schema_changes=true`) announce it.
 
 ## Monitoring
 
-Scrape `/metrics` on every node. Sinks and the source report on the
+For a look by hand, open the dashboard of any node (`--http-listen`); the
+README section [The dashboard](../README.md#the-dashboard) explains each
+panel. For alerts, scrape `/metrics` on every node. Sinks and the source report on the
 leader, so aggregate across nodes. Suggested Prometheus rules:
 
 ```yaml

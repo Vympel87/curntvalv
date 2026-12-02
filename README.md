@@ -607,6 +607,45 @@ empty value turns it off). It is open unless a token is set (see
 | `/api/status` | The whole cluster as JSON, from any node |
 | `/api/events` | Changes as server-sent events; `?table=orders`, `&from=INDEX` |
 
+### The dashboard
+
+![The dashboard of a 3-node cluster with a Postgres source and two ClickHouse sinks](docs/dashboard.png)
+
+Open any node: it shows the whole cluster, refreshes every 2 seconds and
+changes nothing (it only reads `/api/status` and `/api/events`).
+
+- **Header**: the version of this node and the current leader, or "this
+  node is not answering" when the status request fails.
+- **Cluster**: one row per member, this node marked. **State** is
+  `leader`, `follower`, `candidate` or `unreachable` (hover for the
+  error), with `learner` for a node still catching up after `member add`.
+  **First** and **Last** are the log entries the node holds, **Commit** and
+  **Applied** how far it has committed and applied, **Snapshot** the entry
+  its newest snapshot covers. A follower whose Applied stays behind the
+  leader's is slow or cut off.
+- **Pipeline**, as the leader sees it (`no leader` without one):
+  - **Source**: Postgres, MySQL or MariaDB, with its state: `running`,
+    `retrying` (with the last error below), `failed` (needs an operator,
+    see `source reset`) or `resetting`.
+  - **Retention**: the limits (`keep everything` without), the log size on
+    the leader, and what holds compaction back: a sink or a named
+    subscription that has not read far enough, or else the entry up to
+    which the log may be cut.
+  - **Sinks**: one row per sink. **State** is `running`, `retrying` (the
+    last delivery failed and is tried again) or `failed` (stopped until
+    `sink reset`, a leader change or a restart); `standby` on a node that
+    is not the leader. **Offset** is the last log entry delivered, **Lag**
+    how many entries it is behind, **Delivered** and **Failures** count
+    deliveries, **Last error** is the newest failure.
+  - **Backfills**, shown while there are any: table, state (`pending`
+    while it runs, then `done`, `cancelled` or `failed`), rows so far, the last key
+    read and the log entry the backfill started at.
+- **Live changes**: the newest 200 changes as they are committed (insert,
+  update, delete), with table, change id, commit time and the row. Type
+  table names separated by commas and press Apply to follow only those;
+  Pause stops adding changes without disconnecting. The feed starts at
+  the moment the page opens; use `curntvalv subscribe --from` for history.
+
 Scrape every node; sinks and the source report from the leader:
 
 ```yaml
