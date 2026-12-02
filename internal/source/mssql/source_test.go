@@ -3,6 +3,7 @@ package mssql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -203,6 +204,13 @@ func runSource(t *testing.T, cfg Config, n *testNode, setup ...func(*Source)) (*
 	var once sync.Once
 	stop := func() { once.Do(func() { cancel(); <-done }) }
 	t.Cleanup(stop)
+	t.Cleanup(func() {
+		// Runs before stop: what the source was doing when the test failed.
+		if t.Failed() {
+			state, msg := src.Health()
+			t.Logf("source %s %q; stored %+v; %d events", state, msg, n.fsm.Source(), len(n.events()))
+		}
+	})
 	return src, stop
 }
 
@@ -226,6 +234,17 @@ func rowStrings(r *pb.Row) []string {
 			out = append(out, "<null>")
 		} else {
 			out = append(out, string(v.GetData()))
+		}
+	}
+	return out
+}
+
+// rows returns the stored row changes, without source reset events.
+func (n *testNode) rows() []storedEvent {
+	var out []storedEvent
+	for _, ev := range n.events() {
+		if ev.op != pb.Op_OP_SOURCE_RESET {
+			out = append(out, ev)
 		}
 	}
 	return out
@@ -274,12 +293,27 @@ func (n *testNode) events() []storedEvent {
 
 func waitFor(t *testing.T, what string, timeout time.Duration, cond func() bool) {
 	t.Helper()
+	waitForDiag(t, what, timeout, cond, func() string { return "" })
+}
+
+// waitForDiag is waitFor that says more on a timeout.
+func waitForDiag(t *testing.T, what string, timeout time.Duration, cond func() bool, diag func() string) {
+	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for !cond() {
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
+			t.Fatalf("timed out waiting for %s %s", what, diag())
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// diag describes the source and the stored position for a timeout.
+func diag(src *Source, n *testNode, e *msEnv) func() string {
+	return func() string {
+		state, msg := src.Health()
+		return fmt.Sprintf("(%d events; source %s %q; stored %+v; database ends at %s)",
+			len(n.events()), state, msg, n.fsm.Source(), e.maxLSN())
 	}
 }
 
@@ -303,7 +337,12 @@ func TestIngestChanges(t *testing.T) {
 	e.exec("INSERT INTO dbo.orders VALUES (1, N'a'), (2, N'b')")
 	e.exec("UPDATE dbo.orders SET note = N'c' WHERE id = 1")
 	e.exec("DELETE FROM dbo.orders WHERE id = 2")
-	start := time.Now()
+	// The server's clock, not ours: an emulated SQL Server's clock can lag
+	// the host's under load. What is tested is the time zone conversion.
+	var start time.Time
+	if err := e.db.QueryRow("SELECT SYSUTCDATETIME()").Scan(&start); err != nil {
+		t.Fatal(err)
+	}
 
 	waitFor(t, "4 events", captureWait, func() bool { return len(n.events()) == 4 })
 	evs := n.events()
@@ -329,7 +368,7 @@ func TestIngestChanges(t *testing.T) {
 	for _, ev := range evs {
 		at := time.UnixMicro(ev.at)
 		if d := start.Sub(at); d < -5*time.Second || d > time.Minute {
-			t.Fatalf("commit time %v, test ran at %v", at, start)
+			t.Fatalf("commit time %v, the server's clock said %v (UTC) after the inserts", at, start)
 		}
 	}
 	src := n.fsm.Source()
@@ -509,7 +548,7 @@ func TestResumePartial(t *testing.T) {
 func TestRestartNoLossNoDuplicates(t *testing.T) {
 	e := newMsEnv(t)
 	n := startNode(t, t.TempDir())
-	_, stop := runSource(t, e.config(Limits{MaxEvents: 2}), n)
+	src, stop := runSource(t, e.config(Limits{MaxEvents: 2}), n)
 	waitStarted(t, n)
 	const rows = 60
 	done := make(chan struct{})
@@ -526,10 +565,10 @@ func TestRestartNoLossNoDuplicates(t *testing.T) {
 	for range 3 {
 		time.Sleep(400 * time.Millisecond)
 		stop()
-		_, stop = runSource(t, e.config(Limits{MaxEvents: 2}), n)
+		src, stop = runSource(t, e.config(Limits{MaxEvents: 2}), n)
 	}
 	<-done
-	waitFor(t, "every row", 2*captureWait, func() bool { return len(n.events()) >= 2*rows })
+	waitForDiag(t, "every row", 2*captureWait, func() bool { return len(n.events()) >= 2*rows }, diag(src, n, e))
 	time.Sleep(time.Second)
 	seen := map[string]bool{}
 	for _, ev := range n.events() {
@@ -605,6 +644,61 @@ func TestCleanupLosesChanges(t *testing.T) {
 	if len(n.events()) != 0 {
 		t.Fatal("stored changes after a gap")
 	}
+
+	// A source reset accepts the gap (design D41): the first insert is gone,
+	// the second is still there and is read, and so is what follows.
+	before := n.fsm.Source()
+	_, r, err := src.Reset(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.GetPreviousGtidSet() != before.GTIDSet || r.GetGtidSet() != (gtid.LSN{}).String() || !strings.Contains(r.GetReason(), "no longer have") {
+		t.Fatalf("reset %+v (stored %s)", r, before.GTIDSet)
+	}
+	if _, _, err := src.Reset(context.Background()); !errors.Is(err, ErrNotFailed) {
+		t.Fatalf("second reset: %v", err)
+	}
+	e.exec("INSERT INTO dbo.orders VALUES (3, N'c')")
+	waitFor(t, "rows 2 and 3", captureWait, func() bool { return len(n.rows()) == 2 })
+	if evs := n.rows(); evs[0].values[0] != "2" || evs[1].values[0] != "3" {
+		t.Fatalf("after the reset: %+v", evs)
+	}
+	if a := n.fsm.Source().Anomalies; a != 0 {
+		t.Fatalf("%d anomalies", a)
+	}
+}
+
+// TestResetDiverged points a cluster at another database, whose change
+// tables end before the stored position: ingest stops, and a reset moves
+// to that database's end.
+func TestResetDiverged(t *testing.T) {
+	a := newMsEnv(t)
+	n := startNode(t, t.TempDir())
+	_, stop := runSource(t, a.config(Limits{}), n)
+	waitStarted(t, n)
+	for i := range 20 {
+		a.exec("INSERT INTO dbo.orders VALUES (@p1, N'a')", i)
+	}
+	waitFor(t, "20 events", captureWait, func() bool { return len(n.events()) == 20 })
+	stop()
+	b := newMsEnv(t)
+	waitFor(t, "b's capture job", captureWait, func() bool { return !b.maxLSN().IsZero() })
+	if b.maxLSN().String() >= n.fsm.Source().GTIDSet {
+		t.Skipf("the new database's LSNs (%s) are not behind the old one's (%s)", b.maxLSN(), n.fsm.Source().GTIDSet)
+	}
+	src, _ := runSource(t, b.config(Limits{}), n)
+	if msg := waitHealth(t, src, "failed"); !strings.Contains(msg, "not one of this database") {
+		t.Fatalf("error %q", msg)
+	}
+	_, r, err := src.Reset(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := gtid.ParseLSN(r.GetGtidSet()); l.Compare(b.maxLSN()) > 0 || l.Compare(gtid.MustParsePos(r.GetPreviousGtidSet()).LSN()) >= 0 {
+		t.Fatalf("reset to %s, b ends at %s", r.GetGtidSet(), b.maxLSN())
+	}
+	b.exec("INSERT INTO dbo.orders VALUES (100, N'b')")
+	waitFor(t, "b's row", captureWait, func() bool { evs := n.rows(); return len(evs) == 21 && evs[20].values[0] == "100" })
 }
 
 // TestLeastPrivilege reads changes with a login that may only SELECT the

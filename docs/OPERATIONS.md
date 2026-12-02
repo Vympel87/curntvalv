@@ -150,8 +150,10 @@ history, or `sys.dm_cdc_errors`, when changes stop arriving.
 **Cleanup retention is the buffer.** The cleanup job deletes change rows
 after `retention` minutes (default 4320, 3 days) whether curntValv read
 them or not. If the cluster is down or ingest stopped for longer, the
-source stops with "no longer have changes" (ErrChangesLost). Keep the
-retention well above the longest outage you plan for:
+source stops with "no longer have changes" (ErrChangesLost);
+`curntvalv source reset --to-server` skips what is gone and continues
+with the rest. Keep the retention well above the longest outage you plan
+for:
 
 ```sql
 EXEC sys.sp_cdc_change_job @job_type = N'cleanup', @retention = 10080;  -- 7 days
@@ -182,8 +184,9 @@ rows and briefly block writers; a chunk is at most 1000 rows or 1 MiB.
 the database (and its CDC tables) is the same, so ingest continues once
 the capture job runs on the new primary (create the CDC jobs there, as
 the SQL Server documentation describes); a
-restored backup or another database stops ingest with ErrDiverged, and
-there is no source reset for SQL Server yet: start a new cluster.
+restored backup or another database stops ingest with ErrDiverged;
+`curntvalv source reset --to-server` continues from that database's
+current end (what happened before is another history).
 
 ## Monitoring
 

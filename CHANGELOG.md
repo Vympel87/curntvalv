@@ -21,13 +21,16 @@ break compatibility; from 1.0 on, the promise in README "Compatibility"
   their order; a table's definition change through a second capture
   instance is followed without loss. SQL Server types are written as
   their Postgres counterparts. `gtid` of a change is its commit LSN;
-  `curntvalv status` says `SOURCE sqlserver`. No source reset for SQL
-  Server yet.
+  `curntvalv status` says `SOURCE sqlserver`.
 - Backfill for SQL Server (design D40): `curntvalv backfill start|cancel`
   and `--backfill-initial`, with watermarks written to a table with a
   capture instance (`--mssql-watermark-table`, default
   `dbo.curntvalv_watermark`, created by an operator). Backfilled rows
   equal the stream's, type for type.
+- `curntvalv source reset --to-server` for SQL Server (design D41): after
+  changes the CDC cleanup removed, or a position the database does not
+  have, continue with what it has. The `source_reset` event carries the
+  old and the new LSN in `previous_gtid_set` and `gtid_set`.
 - `make test-mssql` (SQL Server 2022 in Docker); CI runs the SQL Server
   tests.
 

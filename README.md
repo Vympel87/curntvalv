@@ -631,10 +631,14 @@ Limits for now:
   itself, losing and repeating nothing.
 - The CDC cleanup job deletes changes after 3 days by default. If the
   cluster was stopped longer and changes it had not read are gone, ingest
-  stops with the reason; raise the retention
+  stops with the reason (see `source reset` below); raise the retention
   (`sys.sp_cdc_change_job @job_type = N'cleanup', @retention = MINUTES`)
   if that can happen.
-- No `source reset` for SQL Server yet.
+- If changes were removed before they were read, or the cluster was
+  pointed at another database (a restored backup), ingest stops with the
+  reason. `curntvalv source reset --to-server` accepts the gap (design
+  D41): what is gone is skipped, everything still there is read, and
+  sinks and subscribers get a `source_reset` event.
 - Commit times come from `cdc.lsn_time_mapping` (3 ms precision, server
   time zone turned into UTC with its current offset).
 

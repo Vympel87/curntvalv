@@ -1505,9 +1505,7 @@ own change data capture (CDC): the capture job, run by SQL Server Agent,
 copies changes of enabled tables from the transaction log into change
 tables, and the source reads those. Reading the log directly is not
 documented, so this is the supported way. The log, sinks and subscribers
-do not change, as for MySQL (D35). Stage 1 is streaming; backfill and
-source reset follow (backfill is D40; `source reset` says it is not
-supported until then).
+do not change, as for MySQL (D35). Backfill is D40, source reset D41.
 
 - **Server setup.** CDC on for the database (`sys.sp_cdc_enable_db`) and a
   capture instance per table (`sys.sp_cdc_enable_table`), SQL Server
@@ -1547,10 +1545,9 @@ supported until then).
 - **Lost changes.** The CDC cleanup job deletes change rows older than
   its retention (3 days by default) and moves the instance's low end
   (`sys.fn_cdc_get_min_lsn`). If an instance starts after the position,
-  either it is new (created after the position's commit time, from
-  `sys.fn_cdc_map_lsn_to_time`; it is then read from its start) or the
-  cleanup removed changes the cluster has not read: ErrChangesLost, which
-  stops ingest. A stored position after the max LSN (another database, a
+  either it started later (a new table or definition; it is then read
+  from its start) or the cleanup removed changes the cluster has not read:
+  ErrChangesLost, which stops ingest. They are told apart below. A stored position after the max LSN (another database, a
   restored backup) is ErrDiverged.
 - **Definition changes.** A capture instance keeps the columns it was
   created with. To follow an `ALTER TABLE`, an operator creates a second
@@ -1593,12 +1590,22 @@ supported until then).
 - **Lost changes, measured.** The cleanup job deletes change rows and the
   commit times of `cdc.lsn_time_mapping` below one low water mark (checked
   on SQL Server 2022: after a cleanup the table starts at it). So the
-  check above asks for the position's commit time: present means the
-  cleanup has not passed the position, and an instance starting after it
-  started later (also a new cluster whose start LSN is older than an
-  instance the capture job had not reached yet); gone means changes may
-  be lost. A cleanup of one instance by hand
-  (`sys.sp_cdc_cleanup_change_table`) leaves the times and is not caught.
+  check above asks whether the newest transaction read is still in the
+  mapping (`sys.fn_cdc_map_lsn_to_time`, an exact match): yes means the
+  cleanup has not passed the position, and an instance starting later
+  started later (also a new cluster whose start is older than an instance
+  the capture job had not reached yet); no means changes may be lost.
+  The mapping also holds the capture job's scan markers (`tran_id` 0x00),
+  which the job deletes again; `sys.fn_cdc_get_max_lsn()` may be one. So
+  stored positions are always transactions: a new cluster starts at the
+  newest transaction at or before the max LSN (waiting for one, as
+  enabling a table is one), and a position-only batch stores the newest
+  transaction read (`cdc.lsn_time_mapping`, readable with the source's
+  rights). Found under load in the full test run: a start at a scan
+  marker, deleted later, looked like a cleanup. The zero LSN (after a
+  reset, D41) is never lost. A cleanup of one instance by hand
+  (`sys.sp_cdc_cleanup_change_table`) leaves the mapping and is not
+  caught.
 - **Key columns.** `sp_cdc_help_change_data_capture` lists the previous
   instance's key columns for an instance without a key index (seen on
   2022), so keys are taken only when `index_name` is set.
@@ -1646,6 +1653,30 @@ dropped, the rest stored at the high watermark's place in the log.
   typed keys, the schema id shared with the stream, the initial backfill,
   refusals (no watermark table, no instance, unpageable key) and an
   end-to-end backfill with a leader kill.
+
+### D41. SQL Server source reset
+
+`curntvalv source reset --to-server` (the MySQL flag, D37) moves a SQL
+Server source stopped by its position to one the database can continue
+from, and stores an OP_SOURCE_RESET event with the old and the new LSN
+(`previous_gtid_set`, `gtid_set`).
+
+- **When.** Only after ErrChangesLost (the cleanup removed changes not
+  read), ErrDiverged (the stored position is past the database's end:
+  another database, a restored backup) or ErrPartialLost, on the leader
+  whose source failed in this term (ErrNotFailed otherwise), as for MySQL.
+- **Where to.** The newest transaction the database has at or before the
+  stored position (or its end, when the position is past it). After a
+  cleanup it has none, so this is the zero LSN: everything the database
+  still has is read (all of it after what the cluster stored), and only
+  what is gone is skipped. After a position past the end (another
+  database, a restored backup): the database's newest transaction, as a
+  new cluster would start; changes from before are of another history. The FSM takes it like a MySQL reset: the
+  stored LSN is replaced, the partial transaction forgotten.
+- **Testing.** A cleanup that removes an unread change, then a reset:
+  the removed row is skipped, the next one and later ones arrive, a
+  second reset is refused. A cluster pointed at another database stops
+  with ErrDiverged and continues there after a reset.
 
 ## 4. Data model
 

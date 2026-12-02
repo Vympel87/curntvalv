@@ -357,12 +357,12 @@ func sinkCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 // sourceCmd moves the Postgres source to its replication slot's position
 // after a failover check stopped ingest (design D7).
 func sourceCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	const want = "want: source reset --to-slot (Postgres) | source reset --to-server (MySQL)"
+	const want = "want: source reset --to-slot (Postgres) | source reset --to-server (MySQL, SQL Server)"
 	var toSlot, toServer bool
 	cf, pos, err := parseClientFlags("source", args, stderr, func(fs *flag.FlagSet) {
 		fs.BoolVar(&toSlot, "to-slot", false, "Postgres: continue from the replication slot's current position (created if missing), "+
 			"accepting that changes between the stored position and the slot may be missing or repeated")
-		fs.BoolVar(&toServer, "to-server", false, "MySQL: continue with the transactions the server still has, "+
+		fs.BoolVar(&toServer, "to-server", false, "MySQL, SQL Server: continue with the transactions the server still has, "+
 			"accepting that changes it purged or lacks may be missing or repeated")
 	})
 	if err != nil {
@@ -382,12 +382,11 @@ func sourceCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		if err != nil {
 			return err
 		}
-		switch kind := st.GetSourceKind(); {
-		case kind == "sqlserver":
-			return usageErr("the source is SQL Server, which has no source reset yet")
-		case (kind == "mysql" || kind == "mariadb") && toSlot:
-			return usageErr("the source is MySQL or MariaDB: source reset --to-server")
-		case kind != "mysql" && kind != "mariadb" && toServer:
+		kind := st.GetSourceKind()
+		switch {
+		case (kind == "mysql" || kind == "mariadb" || kind == "sqlserver") && toSlot:
+			return usageErr("the source is %s: source reset --to-server", kind)
+		case kind != "mysql" && kind != "mariadb" && kind != "sqlserver" && toServer:
 			return usageErr("the source is Postgres: source reset --to-slot")
 		}
 		resp, err := c.ResetSource(ctx, &pb.ResetSourceRequest{})
@@ -396,7 +395,11 @@ func sourceCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		}
 		r := resp.GetSourceReset()
 		if toServer {
-			fmt.Fprintf(stdout, "source reset (index %d): from GTIDs %q to %q\n", resp.GetIndex(), r.GetPreviousGtidSet(), r.GetGtidSet())
+			what := "GTIDs"
+			if kind == "sqlserver" {
+				what = "LSN"
+			}
+			fmt.Fprintf(stdout, "source reset (index %d): from %s %q to %q\n", resp.GetIndex(), what, r.GetPreviousGtidSet(), r.GetGtidSet())
 			fmt.Fprintln(stdout, "sinks and subscribers receive a source_reset event; changes between the two positions may be missing or repeated")
 			return nil
 		}

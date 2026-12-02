@@ -166,12 +166,9 @@ func TestPickAndOrder(t *testing.T) {
 	}
 }
 
-func TestNotSupported(t *testing.T) {
+func TestInitialState(t *testing.T) {
 	s, err := New(Config{URL: "sqlserver://h?database=d"}, nil, nil)
 	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := s.Reset(t.Context()); !errors.Is(err, ErrNotSupported) {
 		t.Fatal(err)
 	}
 	if st, _ := s.Health(); st != "standby" || s.Flavor() != "sqlserver" {

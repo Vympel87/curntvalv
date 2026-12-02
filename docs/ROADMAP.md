@@ -110,7 +110,8 @@ Done: M0–M7 (v0.1.0), v0.2.0 to v0.10.0, v1.0.0, v1.1.0, v1.2.0.
   their Postgres counterparts (design D39) (done)
 - Backfill for SQL Server: chunks between watermarks written to a table
   with a capture instance (D40) (done)
-- `source reset` for SQL Server (accept changes the cleanup removed)
+- `source reset` for SQL Server (accept changes the cleanup removed) (D41)
+  (done)
 
 ## After 1.3
 

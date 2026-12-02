@@ -91,9 +91,9 @@ var (
 	ErrDiverged = errors.New("sqlserver: the stored position is not one of this database; refusing to continue")
 	// ErrPartialLost means the transaction stored in part is gone.
 	ErrPartialLost = errors.New("sqlserver: the transaction stored in part is no longer in the change tables")
-	// ErrNotSupported is returned by what the SQL Server source does not do
-	// yet.
-	ErrNotSupported = errors.New("sqlserver: not supported by the SQL Server source yet")
+	// ErrNotFailed is returned by Reset when ingest has not stopped because
+	// of its position.
+	ErrNotFailed = errors.New("sqlserver: ingest has not stopped because of its position on this node; a source reset is only for that")
 )
 
 // Source runs the SQL Server ingest on whichever node is the Raft leader.
@@ -110,6 +110,7 @@ type Source struct {
 	lastErr    string
 	stats      Stats
 	failedTerm uint64
+	failErr    error // what stopped ingest in failedTerm
 
 	// afterChunkRead runs between reading a backfill chunk and writing its
 	// high watermark; tests widen the window with it.
@@ -196,9 +197,107 @@ func isFatal(err error) bool {
 		errors.Is(err, ErrPartialLost) || errors.Is(err, ErrProtocol)
 }
 
-// Reset is not supported yet (design D39).
-func (s *Source) Reset(context.Context) (uint64, *pb.SourceReset, error) {
-	return 0, nil, fmt.Errorf("%w: source reset", ErrNotSupported)
+// resettable reports the errors a source reset is for: the stored
+// position does not fit the database.
+func resettable(err error) bool {
+	return errors.Is(err, ErrChangesLost) || errors.Is(err, ErrDiverged) || errors.Is(err, ErrPartialLost)
+}
+
+// resetLSN is the position a reset continues after (design D41): the
+// newest transaction the database has, not after the stored position
+// unless that is past the database's end. After changes the cleanup
+// removed the database has none up to the stored position, so this is the
+// zero LSN and everything it still has is read; only what is gone is
+// skipped. After a position past its end (another database, a restored
+// backup) it is the database's current end, as for a new cluster.
+func resetLSN(ctx context.Context, db *sql.DB, stored, end gtid.LSN) (gtid.LSN, error) {
+	if stored.Compare(end) > 0 {
+		stored = end
+	}
+	return realAt(ctx, db, stored)
+}
+
+// Reset moves the source to a position the database can continue from
+// (resetLSN) and stores an OP_SOURCE_RESET event with the old and the new
+// LSN. It is for a source stopped by its position (ErrChangesLost,
+// ErrDiverged, ErrPartialLost) and works only on the leader whose source
+// failed in the current term. Changes between the two positions may be
+// missing or repeated; the event tells sinks and subscribers so. Ingest
+// starts again afterwards.
+func (s *Source) Reset(ctx context.Context) (uint64, *pb.SourceReset, error) {
+	st, err := s.node.Status(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	if st.State != raft.StateLeader {
+		return 0, nil, &raft.NotLeaderError{Leader: st.Leader}
+	}
+	s.mu.Lock()
+	if s.health != "failed" || s.failedTerm != st.Term || !resettable(s.failErr) {
+		s.mu.Unlock()
+		return 0, nil, ErrNotFailed
+	}
+	reason := s.lastErr
+	s.health = "resetting"
+	s.mu.Unlock()
+
+	idx, r, err := s.reset(ctx, st.Term, reason)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil {
+		s.health = "failed" // keep the error that stopped ingest
+		return 0, nil, err
+	}
+	s.failedTerm, s.failErr, s.health, s.lastErr = 0, nil, "standby", ""
+	s.log.Warn("source reset: ingest continues with what the database has", "previous", r.GetPreviousGtidSet(),
+		"lsn", r.GetGtidSet(), "index", idx)
+	return idx, r, nil
+}
+
+func (s *Source) reset(ctx context.Context, term uint64, reason string) (uint64, *pb.SourceReset, error) {
+	if _, err := s.node.ReadIndex(ctx); err != nil {
+		return 0, nil, err
+	}
+	pos := s.state.Source()
+	stored, err := gtid.ParseLSN(pos.GTIDSet)
+	if !pos.MySQL || err != nil {
+		return 0, nil, ErrNotFailed // not a SQL Server position: nothing to reset to
+	}
+	db, err := s.open(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer db.Close()
+	st := &stream{db: db}
+	end, err := st.maxLSN(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	if end == nil {
+		return 0, nil, errNoCapture
+	}
+	l, err := resetLSN(ctx, db, stored, *end)
+	if err != nil {
+		return 0, nil, err
+	}
+	to := l.String()
+	n := max(pos.CommitLSN, pos.PartialLSN) + 1
+	r := &pb.SourceReset{PreviousLsn: pos.CommitLSN, Lsn: n, Reason: reason, PreviousGtidSet: pos.GTIDSet, GtidSet: to}
+	tb := &pb.TxBatch{CommitLsn: n, EndLsn: n, Final: true, CommitTimeUs: time.Now().UnixMicro(), GtidSet: &to,
+		Events: []*pb.Event{{Op: pb.Op_OP_SOURCE_RESET, SourceReset: r}}}
+	data, err := fsm.EncodeTxBatch(tb)
+	if err != nil {
+		return 0, nil, err
+	}
+	p, err := s.node.ProposeAsync(ctx, term, data)
+	if err != nil {
+		return 0, nil, err
+	}
+	idx, err := p.Wait(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	return idx, r, nil
 }
 
 // Run ingests while this node is the leader, until ctx is cancelled. When
@@ -222,7 +321,11 @@ func (s *Source) Run(ctx context.Context) error {
 			continue
 		}
 		if st.State != raft.StateLeader {
-			s.setHealth("standby", nil)
+			s.mu.Lock()
+			if s.health != "resetting" {
+				s.health = "standby"
+			}
+			s.mu.Unlock()
 			continue
 		}
 		s.mu.Lock()
@@ -240,10 +343,14 @@ func (s *Source) Run(ctx context.Context) error {
 			s.setHealth("standby", nil)
 		case isFatal(err):
 			s.mu.Lock()
-			s.failedTerm = st.Term
+			s.failedTerm, s.failErr = st.Term, err
 			s.mu.Unlock()
 			s.setHealth("failed", err)
-			s.log.Error("ingest stopped; fix the cause and restart the node or move leadership", "err", err)
+			if resettable(err) {
+				s.log.Error("ingest stopped; to accept the gap and continue with what the database has, run `curntvalv source reset --to-server` (design D41)", "err", err)
+			} else {
+				s.log.Error("ingest stopped; fix the cause and restart the node or move leadership", "err", err)
+			}
 		default:
 			s.setHealth("retrying", err)
 			s.log.Warn("ingest interrupted, retrying", "err", err, "retry_in", backoff)
@@ -528,15 +635,34 @@ func (s *Source) session(ctx context.Context, term uint64) error {
 				return err
 			}
 		}
+		// The start is the newest transaction, not maxLSN itself, which may
+		// be a scan marker of the capture job that it later deletes (design
+		// D39): stored positions are transactions. Enabling a table is
+		// one, so a database with a capture instance has one soon.
+		start, err := realAt(ctx, db, *maxLSN)
+		for err == nil && start.IsZero() {
+			s.setHealth("retrying", errNoCapture)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(s.cfg.PollInterval):
+			}
+			if maxLSN, err = st.maxLSN(ctx); err == nil && maxLSN != nil {
+				start, err = realAt(ctx, db, *maxLSN)
+			}
+		}
+		if err != nil {
+			return err
+		}
 		st.counter++
-		if err := st.propose(ctx, &pb.TxBatch{CommitLsn: st.counter, EndLsn: st.counter, GtidSet: ptr(maxLSN.String()), Final: true}); err != nil {
+		if err := st.propose(ctx, &pb.TxBatch{CommitLsn: st.counter, EndLsn: st.counter, GtidSet: ptr(start.String()), Final: true}); err != nil {
 			return err
 		}
 		if err := st.settle(ctx, true); err != nil {
 			return err
 		}
-		stored = gtid.PosOfLSN(*maxLSN)
-		s.log.Info("new cluster: capturing changes after the database's current position", "lsn", maxLSN.String())
+		stored = gtid.PosOfLSN(start)
+		s.log.Info("new cluster: capturing changes after the database's current position", "lsn", start.String())
 		if err := s.queueInitial(ctx, db, term); err != nil {
 			return err
 		}
@@ -548,7 +674,7 @@ func (s *Source) session(ctx context.Context, term uint64) error {
 		return fmt.Errorf("%w: stored %s, the change tables end at %s", ErrDiverged, stored, have)
 	}
 	st.pos = stored.LSN()
-	st.proposed = st.pos
+	st.proposed, st.real = st.pos, st.pos
 	if pos.PartialGTID != "" {
 		p, err := gtid.ParseLSN(pos.PartialGTID)
 		if err != nil {
@@ -595,6 +721,10 @@ type stream struct {
 	counter  uint64   // commit_lsn of the last batch proposed
 	pos      gtid.LSN // every transaction up to pos is proposed
 	proposed gtid.LSN // the position last proposed as such or by a transaction
+	// real is the newest transaction read: pos may be a scan marker of the
+	// capture job, which it deletes later; real is in cdc.lsn_time_mapping
+	// until the cleanup removes it (zero before any).
+	real gtid.LSN
 	// partial is the transaction stored in part, and how far.
 	partial        *gtid.LSN
 	partialSeq     uint32
@@ -687,12 +817,21 @@ func (st *stream) run(ctx context.Context) error {
 		}
 		if time.Now().After(nextPosition) {
 			if st.partial == nil && st.pos.Compare(st.proposed) > 0 {
-				st.counter++
-				tb := &pb.TxBatch{CommitLsn: st.counter, EndLsn: st.counter, GtidSet: ptr(st.pos.String()), Final: true}
-				if err := st.propose(ctx, tb); err != nil {
+				r, err := realAt(ctx, st.db, st.pos)
+				if err != nil {
 					return err
 				}
-				st.proposed = st.pos
+				if r.Compare(st.proposed) > 0 {
+					st.counter++
+					tb := &pb.TxBatch{CommitLsn: st.counter, EndLsn: st.counter, GtidSet: ptr(r.String()), Final: true}
+					if err := st.propose(ctx, tb); err != nil {
+						return err
+					}
+					st.proposed = r
+					if r.Compare(st.real) > 0 {
+						st.real = r
+					}
+				}
 			}
 			nextPosition = time.Now().Add(interval)
 		}
@@ -796,7 +935,7 @@ func (st *stream) read(ctx context.Context, to gtid.LSN) error {
 	if err != nil {
 		return err
 	}
-	var posTime *time.Time
+	var anchorGone *bool
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var cursors []*cursor
@@ -834,17 +973,17 @@ func (st *stream) read(ctx context.Context, to gtid.LSN) error {
 			// the position (a new table, a definition that changed, or a
 			// new cluster whose start the capture job had not passed yet),
 			// or the cleanup removed changes not read yet. The cleanup job
-			// also removes the commit times of cdc.lsn_time_mapping below
-			// its low water mark, so the position's time is gone exactly
-			// when the cleanup passed it (design D39).
-			if posTime == nil {
-				t, err := st.lsnTime(ctx, st.pos)
+			// also removes the transactions of cdc.lsn_time_mapping below
+			// its low water mark, so the newest transaction read is gone
+			// exactly when the cleanup passed it (design D39).
+			if anchorGone == nil {
+				gone, err := st.gone(ctx, st.real)
 				if err != nil {
 					return err
 				}
-				posTime = &t
+				anchorGone = &gone
 			}
-			if posTime.IsZero() {
+			if *anchorGone {
 				return fmt.Errorf("%w: %s.%s (capture instance %s) starts at %s, the cluster has read up to %s",
 					ErrChangesLost, in.schema, in.table, in.name, lo, st.pos)
 			}
@@ -943,14 +1082,35 @@ func (st *stream) tableOf(in instance, rows *sql.Rows) (*table, error) {
 	return t, nil
 }
 
-// lsnTime returns the commit time of an LSN in the server's time zone, as
-// create_date is; zero if the cleanup removed it.
-func (st *stream) lsnTime(ctx context.Context, l gtid.LSN) (time.Time, error) {
+// realAt returns the newest transaction at or before l in
+// cdc.lsn_time_mapping, leaving out the capture job's scan markers
+// (tran_id 0x00); zero if there is none.
+func realAt(ctx context.Context, db *sql.DB, l gtid.LSN) (gtid.LSN, error) {
+	var b []byte
+	if err := db.QueryRowContext(ctx, "SELECT MAX(start_lsn) FROM cdc.lsn_time_mapping WHERE start_lsn <= @p1 AND tran_id <> 0x00", l[:]).Scan(&b); err != nil {
+		return gtid.LSN{}, fmt.Errorf("sqlserver: read cdc.lsn_time_mapping: %w", err)
+	}
+	if b == nil {
+		return gtid.LSN{}, nil
+	}
+	r, err := gtid.LSNOf(b)
+	if err != nil {
+		return gtid.LSN{}, fmt.Errorf("%w: lsn_time_mapping: %v", ErrProtocol, err)
+	}
+	return r, nil
+}
+
+// gone reports whether the transaction l is no longer in
+// cdc.lsn_time_mapping: the cleanup removed it. The zero LSN is never gone.
+func (st *stream) gone(ctx context.Context, l gtid.LSN) (bool, error) {
+	if l.IsZero() {
+		return false, nil
+	}
 	var t sql.NullTime
 	if err := st.db.QueryRowContext(ctx, "SELECT sys.fn_cdc_map_lsn_to_time(@p1)", l[:]).Scan(&t); err != nil {
-		return time.Time{}, fmt.Errorf("sqlserver: read the time of %s: %w", l, err)
+		return false, fmt.Errorf("sqlserver: read the time of %s: %w", l, err)
 	}
-	return t.Time, nil
+	return !t.Valid, nil
 }
 
 // offset returns the server's offset from UTC, to turn the commit times of
@@ -1097,7 +1257,7 @@ func (tx *txBuilder) flush(ctx context.Context, final bool) error {
 	tx.events, tx.schemas, tx.size = nil, nil, 0
 	if final {
 		st.partial = nil
-		st.pos, st.proposed = tx.lsn, tx.lsn
+		st.pos, st.proposed, st.real = tx.lsn, tx.lsn, tx.lsn
 	} else {
 		l := tx.lsn
 		st.partial, st.partialSeq, st.partialCounter = &l, tx.first, tx.counter
