@@ -1735,10 +1735,16 @@ The checker runs in two forms (`cmd/curntvalv`, with Postgres):
   for a partition; real partitions are covered by the in-process Raft
   tests), a restart of all nodes, `pg_terminate_backend` on the walsender,
   and webhook outages — with small retention, so logs are cut and nodes
-  install snapshots meanwhile. Every consumer (a webhook, a subscriber, a
-  webhook with `transactions=true`) must hold exactly rows 1..N after
-  de-duplication by event id, the transactional one only whole
-  transactions (D30), and every node the same log. CI runs it nightly for
+  install snapshots meanwhile. Every consumer (a webhook, a named
+  subscription, a webhook with `transactions=true`) must hold exactly rows
+  1..N after de-duplication by event id, the transactional one only whole
+  transactions (D30), and every node the same log. The subscriber is named
+  because only a named one holds retention back (D22): an anonymous
+  subscriber reading from a paused follower is left behind when the
+  leader cuts its log and the follower installs a snapshot, and then ends
+  with ErrCompacted, as documented. The checks count distinct event ids
+  while waiting and compare rows once, so a run of millions of rows does
+  not copy them on every check. CI runs it nightly for
   30 minutes (`.github/workflows/chaos.yml`); the seed is an annotation.
 - `TestEndToEndRetentionAndReplay` (part of `make test-pg`): size retention,
   a block sink holding the cut back, a drop sink that falls behind and is

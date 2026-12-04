@@ -173,6 +173,23 @@ func waitRows(t *testing.T, name string, get func() (map[string]string, int), hi
 	return ids
 }
 
+// waitCount waits until a consumer has at least want distinct events, for
+// consumers with millions of them: unlike waitRows it does not copy them
+// on every check. It fails when the count does not grow for a minute.
+func waitCount(t *testing.T, name string, count func() int, want int) {
+	t.Helper()
+	seen, stalled := -1, time.Now()
+	waitE2E(t, fmt.Sprintf("%s to have %d events", name, want), time.Hour, func() bool {
+		n := count()
+		if n > seen {
+			seen, stalled = n, time.Now()
+		} else if time.Since(stalled) > time.Minute {
+			t.Fatalf("%s: stuck at %d events, want %d", name, n, want)
+		}
+		return n >= want
+	})
+}
+
 // nodeRow is one line of the node table of `curntvalv status`.
 type nodeRow struct {
 	addr           string
@@ -353,7 +370,10 @@ func TestChaos(t *testing.T) {
 		"--sink", "name=hook,type=webhook,url="+hook.url+",table="+f.table,
 		"--sink", "name=txhook,type=webhook,url="+txHook.url+",table="+f.table+",transactions=true")
 	c := newE2EWith(t, f.env(), args...)
-	sub := c.subscribe("--table", f.table)
+	// A named subscription: retention keeps what it has not read (D22). An
+	// anonymous one may be left behind by compaction, e.g. while it reads
+	// from a paused follower that then installs a snapshot.
+	sub := c.subscribeRows("--name", "chaos", "--table", f.table)
 	f.waitSlot()
 
 	ctx, cancel := context.WithTimeout(context.Background(), dur)
@@ -463,12 +483,20 @@ func TestChaos(t *testing.T) {
 		t.Fatal("writer failed")
 	}
 
-	for name, get := range map[string]func() (map[string]string, int){"webhook": hook.ids, "subscriber": sub.ids, "transactions webhook": txHook.ids} {
-		ids := waitRows(t, name, get, rows)
-		rowRange(t, name, ids, 1, rows)
-		_, n := get()
+	for _, cons := range []struct {
+		name  string
+		count func() int
+		ids   func() (map[string]string, int)
+	}{
+		{"webhook", hook.count, hook.ids},
+		{"subscriber", sub.count, sub.ids},
+		{"transactions webhook", txHook.count, txHook.ids},
+	} {
+		waitCount(t, cons.name, cons.count, rows)
+		ids, n := cons.ids()
+		rowRange(t, cons.name, ids, 1, rows)
 		t.Logf("%s: %d deliveries for %d rows, complete %s after the writer stopped",
-			name, n, rows, time.Since(stopped).Round(time.Second))
+			cons.name, n, rows, time.Since(stopped).Round(time.Second))
 	}
 
 	if v := txHook.violations(); len(v) > 0 {
@@ -570,6 +598,13 @@ func (h *txChecker) ids() (map[string]string, int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return maps.Clone(h.got), h.deliveries
+}
+
+// count returns how many distinct events were received.
+func (h *txChecker) count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.got)
 }
 
 func (h *txChecker) setDown(down bool) {

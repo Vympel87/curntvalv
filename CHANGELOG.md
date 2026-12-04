@@ -6,6 +6,17 @@ All notable changes are listed here. The format follows
 break compatibility; from 1.0 on, the promise in README "Compatibility"
 (design D34) holds for every 1.x release.
 
+## [Unreleased]
+
+### Fixed
+
+- The nightly chaos test failed with a subscriber "stuck" early in the
+  run: it used an anonymous subscription, which retention may cut past
+  (design D22), e.g. when it reads from a paused follower that then
+  installs a snapshot. It now uses a named subscription. While it waits,
+  it counts each consumer's events instead of copying all of them (and
+  re-reading the subscriber's whole output) five times a second.
+
 ## [1.3.0]
 
 A SQL Server source, with backfill and source reset. Nothing changes for

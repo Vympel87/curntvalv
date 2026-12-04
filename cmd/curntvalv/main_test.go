@@ -762,6 +762,13 @@ func (h *hookReceiver) ids() (map[string]string, int) {
 	return maps.Clone(h.got), h.deliveries
 }
 
+// count returns how many distinct events were received.
+func (h *hookReceiver) count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.got)
+}
+
 func (h *hookReceiver) setDown(down bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -775,38 +782,86 @@ func (h *hookReceiver) forget() {
 	h.got, h.deliveries = map[string]string{}, 0
 }
 
-// subscriber is a running `curntvalv subscribe` process.
+// subscriber is a running `curntvalv subscribe` process. Its output is
+// decoded line by line as it arrives.
 type subscriber struct {
-	out *syncBuffer
+	out *syncBuffer // everything printed; nil for subscribeRows
+
+	mu      sync.Mutex
+	partial []byte            // the start of a line not yet complete
+	got     map[string]string // row id by event id
+	n       int               // events printed, with copies
 }
 
+// subscribe starts `curntvalv subscribe` and keeps its output.
 func (c *e2eCluster) subscribe(args ...string) *subscriber {
 	c.t.Helper()
-	s := &subscriber{out: &syncBuffer{}}
+	return c.startSubscriber(&syncBuffer{}, args)
+}
+
+// subscribeRows starts `curntvalv subscribe` and keeps only the decoded
+// events, for long runs whose output would not fit in memory.
+func (c *e2eCluster) subscribeRows(args ...string) *subscriber {
+	c.t.Helper()
+	return c.startSubscriber(nil, args)
+}
+
+func (c *e2eCluster) startSubscriber(out *syncBuffer, args []string) *subscriber {
+	c.t.Helper()
+	s := &subscriber{out: out, got: map[string]string{}}
 	cmd := exec.Command(c.bin, append([]string{"subscribe", "--addr", strings.Join(c.addrs, ",")}, args...)...)
 	cmd.Env = append(os.Environ(), c.cliEnv...)
-	cmd.Stdout = s.out
+	stderr := &syncBuffer{}
+	cmd.Stdout, cmd.Stderr = s, stderr
 	if err := cmd.Start(); err != nil {
 		c.t.Fatal(err)
 	}
 	c.t.Cleanup(func() {
 		cmd.Process.Signal(os.Interrupt)
-		cmd.Wait()
+		err := cmd.Wait()
+		if c.t.Failed() {
+			c.t.Logf("subscribe exited (%v), stderr:\n%s", err, stderr.String())
+		}
 	})
 	return s
 }
 
-func (s *subscriber) ids() (map[string]string, int) {
-	ids := map[string]string{}
-	n := 0
-	for _, line := range strings.Split(s.out.String(), "\n") {
-		var e event.JSON
-		if json.Unmarshal([]byte(line), &e) != nil {
-			continue // empty or partly written line
-		}
-		row, _ := e.After["id"].(string)
-		ids[e.ID] = row
-		n++
+// Write takes the process's standard output.
+func (s *subscriber) Write(p []byte) (int, error) {
+	if s.out != nil {
+		s.out.Write(p)
 	}
-	return ids, n
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.partial = append(s.partial, p...)
+	rest := s.partial
+	for {
+		i := bytes.IndexByte(rest, '\n')
+		if i < 0 {
+			break
+		}
+		var e event.JSON
+		if json.Unmarshal(rest[:i], &e) == nil {
+			row, _ := e.After["id"].(string)
+			s.got[e.ID] = row
+			s.n++
+		}
+		rest = rest[i+1:]
+	}
+	s.partial = bytes.Clone(rest)
+	return len(p), nil
+}
+
+// ids returns the row of every event id and how many events were printed.
+func (s *subscriber) ids() (map[string]string, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.got), s.n
+}
+
+// count returns how many distinct events were printed.
+func (s *subscriber) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.got)
 }
