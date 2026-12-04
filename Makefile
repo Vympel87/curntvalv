@@ -34,7 +34,7 @@ proto:
 PG_TEST_URL ?= postgres://postgres:postgres@127.0.0.1:55432/postgres?sslmode=disable
 
 pg-up:
-	@docker inspect curntvalv-test-pg >/dev/null 2>&1 || docker run -d --name curntvalv-test-pg \
+	@docker start curntvalv-test-pg >/dev/null 2>&1 || docker run -d --name curntvalv-test-pg \
 		-p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=postgres postgres:17 \
 		-c wal_level=logical -c max_replication_slots=20 -c max_wal_senders=20
 	@until docker exec curntvalv-test-pg pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done
@@ -51,7 +51,7 @@ test-pg: pg-up
 MYSQL_TEST_URL ?= mysql://root:curntvalv@127.0.0.1:53306/
 
 mysql-up:
-	@docker inspect curntvalv-test-mysql >/dev/null 2>&1 || docker run -d --name curntvalv-test-mysql \
+	@docker start curntvalv-test-mysql >/dev/null 2>&1 || docker run -d --name curntvalv-test-mysql \
 		-p 127.0.0.1:53306:3306 -e MYSQL_ROOT_PASSWORD=curntvalv mysql:8.4 \
 		--gtid-mode=ON --enforce-gtid-consistency=ON --binlog-row-metadata=FULL
 	@until docker exec curntvalv-test-mysql mysql -uroot -pcurntvalv -h127.0.0.1 -e 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
@@ -67,7 +67,7 @@ test-mysql: mysql-up
 MARIADB_TEST_URL ?= mysql://root:curntvalv@127.0.0.1:53307/
 
 mariadb-up:
-	@docker inspect curntvalv-test-mariadb >/dev/null 2>&1 || docker run -d --name curntvalv-test-mariadb \
+	@docker start curntvalv-test-mariadb >/dev/null 2>&1 || docker run -d --name curntvalv-test-mariadb \
 		-p 127.0.0.1:53307:3306 -e MARIADB_ROOT_PASSWORD=curntvalv mariadb:11.4 \
 		--log-bin --server-id=1 --binlog-format=ROW --binlog-row-metadata=FULL --gtid-strict-mode=ON
 	@until docker exec curntvalv-test-mariadb mariadb -uroot -pcurntvalv -h127.0.0.1 -e 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
@@ -86,7 +86,7 @@ test-mariadb: mariadb-up
 MSSQL_TEST_URL ?= sqlserver://sa:Curntvalv-1@127.0.0.1:51433?database=master&encrypt=disable
 
 mssql-up:
-	@docker inspect curntvalv-test-mssql >/dev/null 2>&1 || docker run -d --name curntvalv-test-mssql --platform linux/amd64 \
+	@docker start curntvalv-test-mssql >/dev/null 2>&1 || docker run -d --name curntvalv-test-mssql --platform linux/amd64 \
 		-p 127.0.0.1:51433:1433 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=Curntvalv-1 -e MSSQL_AGENT_ENABLED=true \
 		-e MSSQL_PID=Developer mcr.microsoft.com/mssql/server:2022-latest
 	@until docker exec curntvalv-test-mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Curntvalv-1 -Q 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
@@ -103,7 +103,7 @@ test-mssql: mssql-up
 CH_TEST_URL ?= http://default:curntvalv@127.0.0.1:58123
 
 ch-up:
-	@docker inspect curntvalv-test-ch >/dev/null 2>&1 || docker run -d --name curntvalv-test-ch \
+	@docker start curntvalv-test-ch >/dev/null 2>&1 || docker run -d --name curntvalv-test-ch \
 		-p 127.0.0.1:58123:8123 -e CLICKHOUSE_PASSWORD=curntvalv --ulimit nofile=262144:262144 \
 		clickhouse/clickhouse-server:25.8
 	@until curl -sf '$(CH_TEST_URL)/?query=SELECT%201' >/dev/null; do sleep 1; done
@@ -127,13 +127,13 @@ SINKS_ENV = CURNTVALV_TEST_NATS_URL='$(NATS_TEST_URL)' CURNTVALV_TEST_REDIS_URL=
 	CURNTVALV_TEST_S3_ENDPOINT='$(S3_TEST_ENDPOINT)'
 
 sinks-up:
-	@docker inspect curntvalv-test-nats >/dev/null 2>&1 || docker run -d --name curntvalv-test-nats \
+	@docker start curntvalv-test-nats >/dev/null 2>&1 || docker run -d --name curntvalv-test-nats \
 		-p 127.0.0.1:54222:4222 nats:2.10 -js
-	@docker inspect curntvalv-test-redis >/dev/null 2>&1 || docker run -d --name curntvalv-test-redis \
+	@docker start curntvalv-test-redis >/dev/null 2>&1 || docker run -d --name curntvalv-test-redis \
 		-p 127.0.0.1:56379:6379 redis:7.4
-	@docker inspect curntvalv-test-meili >/dev/null 2>&1 || docker run -d --name curntvalv-test-meili \
+	@docker start curntvalv-test-meili >/dev/null 2>&1 || docker run -d --name curntvalv-test-meili \
 		-p 127.0.0.1:57700:7700 -e MEILI_MASTER_KEY=curntvalv-test-key -e MEILI_NO_ANALYTICS=true getmeili/meilisearch:v1.11
-	@docker inspect curntvalv-test-kafka >/dev/null 2>&1 || docker run -d --name curntvalv-test-kafka \
+	@docker start curntvalv-test-kafka >/dev/null 2>&1 || docker run -d --name curntvalv-test-kafka \
 		-p 127.0.0.1:59092:9092 -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
 		-e KAFKA_LISTENERS=PLAINTEXT://:9092,BROKER://:9094,CONTROLLER://:9093 \
 		-e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:59092,BROKER://localhost:9094 -e KAFKA_INTER_BROKER_LISTENER_NAME=BROKER \
@@ -141,7 +141,7 @@ sinks-up:
 		-e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
 		-e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
 		-e KAFKA_NUM_PARTITIONS=3 apache/kafka:3.9.1
-	@docker inspect curntvalv-test-s3 >/dev/null 2>&1 || docker run -d --name curntvalv-test-s3 -p 127.0.0.1:58333:8333 \
+	@docker start curntvalv-test-s3 >/dev/null 2>&1 || docker run -d --name curntvalv-test-s3 -p 127.0.0.1:58333:8333 \
 		-v $(CURDIR)/internal/sink/testdata/s3.json:/etc/s3.json:ro chrislusf/seaweedfs:3.80 server -s3 -s3.config=/etc/s3.json -dir=/data
 	@until docker exec curntvalv-test-redis redis-cli ping >/dev/null 2>&1; do sleep 1; done
 	@until docker exec curntvalv-test-s3 sh -c "echo 's3.bucket.create -name curntvalv-test' | weed shell" 2>&1 | grep -qE 'created bucket|already exists'; do sleep 1; done
